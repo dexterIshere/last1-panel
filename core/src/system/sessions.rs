@@ -5,11 +5,11 @@
 //! qui dit, sur les PC des joueurs, pourquoi un jeu perd des images.
 
 use crate::system::game_context::{self, GameContext};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameSession {
     /// Programme mesuré (exécutable Windows sous Proton : « PioneerGame.exe »).
@@ -28,6 +28,8 @@ pub struct GameSession {
     /// « cap » (images tenues à un plafond : synchro, limite d'images),
     /// « loading » (presque que du chargement : écran de compilation des
     /// shaders, menus figés), « ? ».
+    /// Relu à part du résumé gardé (`summary`).
+    #[serde(skip_deserializing)]
     pub limit: &'static str,
     /// Carte qui a dessiné le jeu, d'après MangoHud (en tête de son journal).
     pub gpu_name: Option<String>,
@@ -49,11 +51,11 @@ pub struct GameSession {
     pub details: Vec<String>,
     /// La partie au fil du temps (60 points au plus), pour la courbe.
     pub timeline: Vec<Point>,
-    /// Saccades : relevés (toutes les 100 ms) dont l'image a pris plus de
+    /// Saccades : images (MangoHud les note toutes) qui ont pris plus de
     /// 50 ms, plus de 100 ms, et les minutes des plus longues (20 au plus).
     pub spikes_50: u32,
     pub spikes_100: u32,
-    /// Relevés dont l'image a pris de 25 à 50 ms (le jeu tombe sous 40 i/s
+    /// Images qui ont pris de 25 à 50 ms (le jeu tombe sous 40 i/s
     /// sans pic isolé), et le 0,1 % des images les plus lentes (i/s).
     pub frames_25_50: u32,
     pub fps_point_one_low: f64,
@@ -66,12 +68,12 @@ pub struct GameSession {
     /// Génération d'images au-dessus de la mesure (Lossless Scaling) : images
     /// par seconde moyennes inconnues (0, aussi dans la courbe), 1 % bas des
     /// vraies images.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub generated_frames: bool,
 }
 
 /// Un moment de la partie : moyenne d'une tranche du journal.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Point {
     /// Minutes depuis le début.
@@ -136,8 +138,7 @@ pub fn recent(dir: &Path, count: usize) -> Vec<GameSession> {
     files
         .iter()
         .filter_map(|path| {
-            let name = path.file_stem()?.to_string_lossy().into_owned();
-            let mut session = summarize(&name, &fs::read_to_string(path).ok()?)?;
+            let mut session = summary(path)?;
             session.context = game_context::load(path);
             // MangoHud n'a pas lu la carte : la charge relevée par le service.
             if session.limit == "?"
@@ -152,8 +153,49 @@ pub fn recent(dir: &Path, count: usize) -> Vec<GameSession> {
         .collect()
 }
 
-/// Garde les `keep` derniers journaux (et leurs résumés) : MangoHud en écrit
-/// un par partie, quelques Mo par heure de jeu.
+/// Résumé d'un journal, gardé à côté (`.session.json`) une fois la partie
+/// finie : MangoHud note chaque image, une centaine de Mo par heure de jeu
+/// à 250 i/s, à ne pas relire à chaque ouverture du panneau. Un journal
+/// plus récent que son résumé (partie en cours) est relu.
+fn summary(path: &Path) -> Option<GameSession> {
+    let cache = path.with_extension("session.json");
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(log), Some(saved)) = (modified(path), modified(&cache))
+        && saved >= log
+        && let Some(saved) =
+            fs::read_to_string(&cache).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        && let Some(limit) = saved.get("limit").and_then(|l| l.as_str()).map(limit_of)
+        && let Ok(mut session) = serde_json::from_value::<GameSession>(saved)
+    {
+        session.limit = limit;
+        return Some(session);
+    }
+    let name = path.file_stem()?.to_string_lossy().into_owned();
+    let session = summarize(&name, &fs::read_to_string(path).ok()?)?;
+    // Partie finie depuis une minute (le journal ne bouge plus) : résumé gardé.
+    let idle = modified(path).and_then(|m| m.elapsed().ok()).is_some_and(|age| age.as_secs() >= 60);
+    if idle && let Ok(text) = serde_json::to_string(&session) {
+        let _ = fs::write(&cache, text);
+    }
+    Some(session)
+}
+
+fn limit_of(limit: &str) -> &'static str {
+    match limit {
+        "gpu" => "gpu",
+        "cpu" => "cpu",
+        "cap" => "cap",
+        "loading" => "loading",
+        _ => "?",
+    }
+}
+
+/// Place gardée pour les journaux : 2 Go (une vingtaine d'heures de jeu à
+/// 250 i/s), le plus récent toujours.
+const LOGS_BUDGET: u64 = 2 << 30;
+
+/// Garde les `keep` derniers journaux (et leurs résumés) dans la place
+/// prévue : MangoHud en écrit un par partie, une image par ligne.
 pub fn prune(dir: &Path, keep: usize) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let mut logs: Vec<_> = entries
@@ -165,8 +207,14 @@ pub fn prune(dir: &Path, keep: usize) {
         })
         .collect();
     logs.sort_by_key(|path| std::cmp::Reverse(date_of(path).unwrap_or_default()));
-    for old in logs.iter().skip(keep) {
+    let mut used = 0u64;
+    for (i, old) in logs.iter().enumerate() {
+        used += fs::metadata(old).map(|m| m.len()).unwrap_or(0);
+        if i == 0 || (i < keep && used <= LOGS_BUDGET) {
+            continue;
+        }
         let _ = fs::remove_file(old);
+        let _ = fs::remove_file(old.with_extension("session.json"));
         let _ = fs::remove_file(game_context::file_for(old));
         let _ = fs::remove_file(old.with_file_name(format!(
             "{}_summary.csv",
@@ -632,5 +680,36 @@ mod tests {
         // Sans génération : rien d'écarté.
         let rows: Vec<_> = (0..600).map(|i| (90.0, 11.1, 50.0, 70.0, (i + 1) * 100_000_000)).collect();
         assert!(!summarize("Game.exe_2026-11-05_00-00-00", &log(&rows)).unwrap().generated_frames);
+    }
+
+    #[test]
+    fn finished_game_summary_is_kept_and_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.exe_2026-11-05_00-00-00.csv");
+        let rows: Vec<_> = (0..900).map(|i| (120.0, 8.3, 50.0, 95.0, (i + 1) * 100_000_000)).collect();
+        fs::write(&path, log(&rows)).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        let first = recent(dir.path(), 5);
+        assert_eq!(first.len(), 1);
+        let cache = path.with_extension("session.json");
+        assert!(cache.exists());
+        // Résumé relu sans le journal (qui n'est plus lisible comme tel).
+        fs::write(&path, "abîmé").unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        assert_eq!(recent(dir.path(), 5), first);
+        assert_eq!(first[0].limit, "gpu");
+        prune(dir.path(), 0);
+        assert!(path.exists(), "le plus récent reste");
+    }
+
+    #[test]
+    fn running_game_is_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game.exe_2026-11-05_00-00-00.csv");
+        let rows: Vec<_> = (0..900).map(|i| (120.0, 8.3, 50.0, 95.0, (i + 1) * 100_000_000)).collect();
+        fs::write(&path, log(&rows)).unwrap();
+        assert_eq!(recent(dir.path(), 5).len(), 1);
+        assert!(!path.with_extension("session.json").exists());
     }
 }

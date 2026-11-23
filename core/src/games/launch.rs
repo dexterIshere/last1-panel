@@ -295,7 +295,7 @@ pub fn plan(profile: &GameProfile, context: &Context) -> Plan {
     if let Some(dir) = context.logs.as_deref().filter(|dir| context.has("mangohud") && !dir.contains(',')) {
         plan.mangohud.extend([
             "autostart_log=1".to_string(),
-            "log_interval=100".to_string(),
+            "log_interval=0".to_string(),
             format!("output_folder={dir}"),
         ]);
         // Plusieurs cartes : les charges et fréquences de celle des jeux.
@@ -526,7 +526,7 @@ mod tests {
         assert_eq!(
             get(&env(&plan), "MANGOHUD_CONFIG").as_deref(),
             Some(
-                "autostart_log=1,log_interval=100,output_folder=/home/j/.local/share/last1-panel/parties,alpha=0,background_alpha=0"
+                "autostart_log=1,log_interval=0,output_folder=/home/j/.local/share/last1-panel/parties,alpha=0,background_alpha=0"
             )
         );
         // Jamais no_display avec la mesure : MangoHud ne démarrerait pas
