@@ -75,6 +75,20 @@ pub enum Fix {
     /// Contrôleur des portables Razer ouvert au compte du joueur : mode
     /// Boost et ventilateurs à fond pendant les jeux (razer.rs).
     RazerCooling,
+    /// Qualité des textures baissée d'un cran dans le jeu dont la partie a
+    /// rempli la mémoire de la carte (jeux Unreal Engine sous Proton,
+    /// steam::lower_textures).
+    GameTextures,
+}
+
+/// Dernière partie (3 min au moins, pas un chargement) qui a rempli la
+/// mémoire de la carte, et cette mémoire (Go).
+pub fn vram_full(sessions: &[GameSession]) -> Option<(&GameSession, f64)> {
+    sessions
+        .iter()
+        .filter(|s| s.limit != "loading" && s.minutes >= 3.0)
+        .take(5)
+        .find_map(|s| s.context.as_ref()?.gpu_vram_total.filter(|total| s.vram_max >= total * 0.95).map(|t| (s, t)))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -155,6 +169,12 @@ pub struct Sources<'a> {
     /// Programmes des parties dont tous les réglages graphiques sont au plus
     /// bas (steam::unreal_settings).
     pub lowest_settings: Vec<String>,
+    /// Programmes des parties dont la qualité des textures peut baisser
+    /// d'un cran (steam::texture_quality au-dessus de 0).
+    pub lowerable_textures: Vec<String>,
+    /// Programmes dont Last1 Panel a déjà baissé les textures après leur
+    /// dernière partie (la suivante dira si ça a suffi).
+    pub textures_lowered: Vec<String>,
 }
 
 /// Variable posée pour toutes les sessions dans /etc/environment (pam_env) :
@@ -1380,13 +1400,7 @@ pub fn run(src: &Sources) -> Report {
 
     // Mémoire de la carte pleine pendant une partie : les textures qui n'y
     // tiennent plus passent par la mémoire du PC, d'où des à-coups.
-    if let Some((s, total)) = src
-        .sessions
-        .iter()
-        .filter(|s| s.limit != "loading" && s.minutes >= 3.0)
-        .take(5)
-        .find_map(|s| s.context.as_ref()?.gpu_vram_total.filter(|total| s.vram_max >= total * 0.95).map(|t| (s, t)))
-    {
+    if let Some((s, total)) = vram_full(&src.sessions) {
         let game = s.program.strip_suffix(".exe").unwrap_or(&s.program);
         let upscaler = if s.gpu_name.as_deref().is_some_and(|n| n.contains("RTX")) { "DLSS" } else { "FSR" };
         checks.push(if src.minimal_textures.contains(&s.program) {
@@ -1400,6 +1414,30 @@ pub fn run(src: &Sources) -> Report {
                     &format!("{game} fills the card's {total} GB, textures already at the lowest: nothing more to set there. What's left: {upscaler} in Performance mode in the game's graphics options, which lightens the card."),
                 ),
             )
+        } else if src.textures_lowered.contains(&s.program) {
+            check(
+                "vram-full",
+                Level::Info,
+                t("Textures baissées d'un cran", "Textures lowered one step"),
+                t(
+                    &format!("{game} remplissait les {total} Go de la carte : ses textures sont baissées d'un cran. La prochaine partie dira si ça suffit."),
+                    &format!("{game} filled the card's {total} GB: its textures are one step lower. The next game will tell whether that is enough."),
+                ),
+            )
+        } else if src.lowerable_textures.contains(&s.program) {
+            // Last1 Panel baisse lui-même les textures d'un cran.
+            Check {
+                fix: Some(Fix::GameTextures),
+                ..check(
+                    "vram-full",
+                    Level::Warning,
+                    t("La mémoire de la carte graphique est pleine", "The graphics card memory is full"),
+                    t(
+                        &format!("{game} remplit les {total} Go de la carte, d'où des à-coups. Textures baissées d'un cran : les images restent presque les mêmes, les à-coups partent."),
+                        &format!("{game} fills the card's {total} GB, hence hitches. Textures one step lower: images stay almost the same, the hitches go away."),
+                    ),
+                )
+            }
         } else {
             check(
                 "vram-full",
@@ -2107,6 +2145,8 @@ mod tests {
             updates: Vec::new(),
             minimal_textures: Vec::new(),
             lowest_settings: Vec::new(),
+            lowerable_textures: Vec::new(),
+            textures_lowered: Vec::new(),
         });
         let ids =
             |level: Level| -> Vec<&str> { report.checks.iter().filter(|c| c.level == level).map(|c| c.id).collect() };
@@ -2226,6 +2266,8 @@ mod tests {
             updates: Vec::new(),
             minimal_textures: Vec::new(),
             lowest_settings: Vec::new(),
+            lowerable_textures: Vec::new(),
+            textures_lowered: Vec::new(),
         };
         let report = run(&sources);
         assert!(report.checks.iter().all(|c| c.level == Level::Ok), "{:#?}", report.checks);
@@ -2301,6 +2343,8 @@ mod tests {
                 updates: Vec::new(),
                 minimal_textures: Vec::new(),
                 lowest_settings: Vec::new(),
+                lowerable_textures: Vec::new(),
+                textures_lowered: Vec::new(),
             })
         };
         let arch = report(None);
@@ -2424,6 +2468,8 @@ mod tests {
             updates: vec!["firefox".into(), "nvidia-utils".into(), "lib32-nvidia-utils".into()],
             minimal_textures: Vec::new(),
             lowest_settings: Vec::new(),
+            lowerable_textures: Vec::new(),
+            textures_lowered: Vec::new(),
         });
         let find = |id: &str| report.checks.iter().find(|c| c.id == id);
         assert!(find("driver").is_none());
@@ -2545,6 +2591,8 @@ mod tests {
                 updates: Vec::new(),
                 minimal_textures: Vec::new(),
                 lowest_settings: Vec::new(),
+                lowerable_textures: Vec::new(),
+                textures_lowered: Vec::new(),
             });
             let check = report.checks.into_iter().find(|c| c.id == "power").unwrap();
             (check.level, check.fix)
@@ -2606,6 +2654,8 @@ mod tests {
                 updates: Vec::new(),
                 minimal_textures: Vec::new(),
                 lowest_settings: if lowest { vec!["PioneerGame.exe".into()] } else { Vec::new() },
+                lowerable_textures: Vec::new(),
+                textures_lowered: Vec::new(),
             })
             .checks
             .into_iter()
@@ -2633,7 +2683,7 @@ mod tests {
     fn full_card_memory_says_to_lower_textures() {
         let pc = pc();
         let exec = FakeExec::new();
-        let with_vram = |vram_max: f64, minimal: bool| {
+        let with_vram = |vram_max: f64, kind: u8| {
             let session = GameSession {
                 program: "PioneerGame.exe".into(),
                 minutes: 30.0,
@@ -2671,18 +2721,24 @@ mod tests {
                 can_zram: true,
                 pacman: true,
                 updates: Vec::new(),
-                minimal_textures: if minimal { vec!["PioneerGame.exe".into()] } else { Vec::new() },
+                minimal_textures: if kind == 1 { vec!["PioneerGame.exe".into()] } else { Vec::new() },
                 lowest_settings: Vec::new(),
+                lowerable_textures: if kind == 2 { vec!["PioneerGame.exe".into()] } else { Vec::new() },
+                textures_lowered: if kind == 3 { vec!["PioneerGame.exe".into()] } else { Vec::new() },
             })
             .checks
             .into_iter()
             .find(|c| c.id == "vram-full")
         };
-        let full = with_vram(5.9, false).unwrap();
+        let full = with_vram(5.9, 0).unwrap();
         assert_eq!(full.level, Level::Warning);
         assert!(full.detail.contains("PioneerGame remplit les 6 Go"), "{}", full.detail);
-        assert!(with_vram(4.0, false).is_none());
-        let limit = with_vram(5.9, true).unwrap();
+        assert!(with_vram(4.0, 0).is_none());
+        let fixable = with_vram(5.9, 2).unwrap();
+        assert_eq!(fixable.fix, Some(Fix::GameTextures));
+        let lowered = with_vram(5.9, 3).unwrap();
+        assert_eq!((lowered.level, lowered.fix), (Level::Info, None));
+        let limit = with_vram(5.9, 1).unwrap();
         assert_eq!(limit.level, Level::Info);
         assert!(limit.detail.contains("textures déjà au plus bas") && limit.detail.contains("FSR"), "{}", limit.detail);
     }
@@ -2763,6 +2819,8 @@ mod tests {
                 updates: Vec::new(),
                 minimal_textures: Vec::new(),
                 lowest_settings: Vec::new(),
+                lowerable_textures: Vec::new(),
+                textures_lowered: Vec::new(),
             });
             let fact = report
                 .facts
@@ -2853,6 +2911,8 @@ mod tests {
             updates: Vec::new(),
             minimal_textures: Vec::new(),
             lowest_settings: Vec::new(),
+            lowerable_textures: Vec::new(),
+            textures_lowered: Vec::new(),
         });
         // Une seule carte vérifiée : la GTX 1650, et son pilote.
         assert_eq!(report.checks.iter().filter(|c| c.id == "rebar").count(), 1);
@@ -2925,6 +2985,8 @@ mod tests {
                 updates: Vec::new(),
                 minimal_textures: Vec::new(),
                 lowest_settings: Vec::new(),
+                lowerable_textures: Vec::new(),
+                textures_lowered: Vec::new(),
             })
             .checks
             .into_iter()

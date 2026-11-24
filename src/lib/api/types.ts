@@ -225,7 +225,8 @@ export type PerfFix =
   | "panel-self-refresh"
   | "cpu-power-limit"
   | "gpu-power-max"
-  | "razer-cooling";
+  | "razer-cooling"
+  | "game-textures";
 
 export interface PerfCheck {
   id: string;

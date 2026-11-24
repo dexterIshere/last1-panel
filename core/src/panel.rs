@@ -362,10 +362,30 @@ impl Panel {
 
     /// Diagnostic des performances en jeu (system/diagnostic.rs), avec les
     /// variables de la session dont Steam et ses jeux héritent.
+    /// Textures baissées d'un cran dans le jeu dont la dernière partie a
+    /// rempli la mémoire de la carte (diagnostic « vram-full »).
+    pub fn lower_game_textures(&self) -> CoreResult<()> {
+        let sessions = crate::system::sessions::recent(&crate::paths::game_logs_dir(), 10);
+        let (session, _) = crate::system::diagnostic::vram_full(&sessions)
+            .ok_or_else(|| CoreError::message(t("Aucune partie n'a rempli la carte.", "No game filled the card.")))?;
+        let root = crate::games::steam::find_root(&crate::paths::home_dir())
+            .ok_or_else(|| CoreError::message(t("Steam n'est pas installé.", "Steam is not installed.")))?;
+        if crate::games::steam::game_running(Path::new("/proc")) {
+            return Err(CoreError::message(t(
+                "Un jeu est ouvert : il réécrirait ses réglages en quittant. Rien n'a changé ; à refaire jeu fermé.",
+                "A game is open: it would rewrite its settings when quitting. Nothing changed; do it again with the game closed.",
+            )));
+        }
+        crate::games::steam::lower_textures(&root, &session.program)?;
+        // Une fois par partie : la suivante dira si ça a suffi.
+        let _ = fs::write(lowered_file(), format!("{}\t{}\n", session.program, session.started));
+        Ok(())
+    }
+
     pub fn performance_report(&self) -> crate::system::diagnostic::Report {
         use crate::games::steam;
-        let steam = steam::find_root(&crate::paths::home_dir());
-        let default_proton = steam.as_deref().and_then(steam::default_compat_tool);
+        let steam = crate::games::steam::find_root(&crate::paths::home_dir());
+        let default_proton = steam.as_deref().and_then(crate::games::steam::default_compat_tool);
         // Les trois derniers jeux lancés, avec le Proton de chacun.
         let recent_games = steam
             .as_deref()
@@ -383,6 +403,14 @@ impl Panel {
             })
             .unwrap_or_default();
         let sessions = crate::system::sessions::recent(&crate::paths::game_logs_dir(), 10);
+        // Textures déjà baissées après la dernière partie qui a rempli la carte.
+        let lowered_text = fs::read_to_string(lowered_file()).unwrap_or_default();
+        let lowered = |program: &String| {
+            crate::system::diagnostic::vram_full(&sessions).is_some_and(|(s, _)| {
+                &s.program == program
+                    && lowered_text.lines().any(|line| line == format!("{}\t{}", s.program, s.started))
+            })
+        };
         let mut report = crate::system::diagnostic::run(&crate::system::diagnostic::Sources {
             sys: &self.sys.sys,
             dev: Path::new("/dev"),
@@ -417,6 +445,25 @@ impl Panel {
                     programs
                 })
                 .unwrap_or_default(),
+            lowerable_textures: steam
+                .as_deref()
+                .map(|root| {
+                    let mut programs: Vec<String> = sessions.iter().map(|s| s.program.clone()).collect();
+                    programs.sort();
+                    programs.dedup();
+                    programs.retain(|program| {
+                        steam::texture_quality(root, program).is_some_and(|q| q > 0) && !lowered(program)
+                    });
+                    programs
+                })
+                .unwrap_or_default(),
+            textures_lowered: {
+                let mut programs: Vec<String> = sessions.iter().map(|s| s.program.clone()).collect();
+                programs.sort();
+                programs.dedup();
+                programs.retain(|program| lowered(program));
+                programs
+            },
             sessions,
             last_launch: last_launch(
                 &crate::paths::last_launch_file(),
@@ -741,6 +788,12 @@ fn safe_name(output: &str) -> String {
 /// fichier à chaque réglage).
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// Dernière partie après laquelle Last1 Panel a baissé les textures
+/// (« programme<TAB>début »).
+fn lowered_file() -> PathBuf {
+    crate::paths::cache_dir().join("textures-lowered.txt")
 }
 
 #[cfg(test)]

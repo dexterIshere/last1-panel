@@ -329,6 +329,49 @@ pub fn texture_quality(root: &Path, program: &str) -> Option<u32> {
 /// Les réglages « sg.* » d'un jeu Unreal Engine (distance d'affichage,
 /// ombres, végétation… ; 0 = le plus bas), sauf la résolution (en %).
 pub fn unreal_settings(root: &Path, program: &str) -> Option<BTreeMap<String, u32>> {
+    let text = fs::read_to_string(unreal_config(root, program)?).ok()?;
+    let settings: BTreeMap<String, u32> = text
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.trim().strip_prefix("sg.")?.split_once('=')?;
+            if key == "ResolutionQuality" {
+                return None;
+            }
+            Some((key.to_string(), value.trim().parse().ok()?))
+        })
+        .collect();
+    (!settings.is_empty()).then_some(settings)
+}
+
+/// Qualité des textures baissée d'un cran (« sg.TextureQuality ») dans les
+/// réglages du jeu ; rend la nouvelle. Jamais pendant que le jeu tourne : il
+/// réécrit ses réglages en quittant.
+pub fn lower_textures(root: &Path, program: &str) -> CoreResult<u32> {
+    let path = unreal_config(root, program)
+        .ok_or_else(|| CoreError::message(t("Réglages du jeu introuvables.", "Game settings not found.")))?;
+    let text = fs::read_to_string(&path)?;
+    let mut lowered = None;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| match line.trim().strip_prefix("sg.TextureQuality=").and_then(|v| v.trim().parse::<u32>().ok()) {
+            Some(quality) if quality > 0 && lowered.is_none() => {
+                lowered = Some(quality - 1);
+                format!("sg.TextureQuality={}", quality - 1)
+            }
+            _ => line.to_string(),
+        })
+        .collect();
+    let quality = lowered.ok_or_else(|| {
+        CoreError::message(t("Textures déjà au plus bas dans ce jeu.", "Textures already at the lowest in this game."))
+    })?;
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let ending = if text.ends_with('\n') { newline } else { "" };
+    fs::write(&path, lines.join(newline) + ending)?;
+    Ok(quality)
+}
+
+/// GameUserSettings.ini d'un jeu Unreal Engine dans son préfixe Proton.
+fn unreal_config(root: &Path, program: &str) -> Option<PathBuf> {
     let stem = program.strip_suffix(".exe").unwrap_or(program);
     let project = stem.split("-Win64-").next().unwrap_or(stem).split("-WinGDK-").next().unwrap_or(stem);
     if project.is_empty() || project.contains(['/', '.']) {
@@ -338,20 +381,10 @@ pub fn unreal_settings(root: &Path, program: &str) -> Option<BTreeMap<String, u3
         fs::read_dir(library.join("steamapps/compatdata")).ok()?.flatten().find_map(|prefix| {
             let config =
                 prefix.path().join("pfx/drive_c/users/steamuser/AppData/Local").join(project).join("Saved/Config");
-            ["WindowsClient", "Windows", "WinGDK"].iter().find_map(|platform| {
-                let text = fs::read_to_string(config.join(platform).join("GameUserSettings.ini")).ok()?;
-                let settings: BTreeMap<String, u32> = text
-                    .lines()
-                    .filter_map(|line| {
-                        let (key, value) = line.trim().strip_prefix("sg.")?.split_once('=')?;
-                        if key == "ResolutionQuality" {
-                            return None;
-                        }
-                        Some((key.to_string(), value.trim().parse().ok()?))
-                    })
-                    .collect();
-                (!settings.is_empty()).then_some(settings)
-            })
+            ["WindowsClient", "Windows", "WinGDK"]
+                .iter()
+                .map(|platform| config.join(platform).join("GameUserSettings.ini"))
+                .find(|path| path.is_file())
         })
     })
 }
@@ -458,6 +491,26 @@ mod tests {
         assert_eq!(texture_quality(root, "PioneerGame.exe"), Some(0));
         assert_eq!(unreal_settings(root, "PioneerGame.exe").unwrap().len(), 1, "sans la résolution");
         assert_eq!(texture_quality(root, "Other-Win64-Shipping.exe"), None);
+    }
+
+    #[test]
+    fn textures_are_lowered_one_step_keeping_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = root.join(
+            "steamapps/compatdata/1808500/pfx/drive_c/users/steamuser/AppData/Local/PioneerGame/Saved/Config/WindowsClient",
+        );
+        fs::create_dir_all(&config).unwrap();
+        let ini = config.join("GameUserSettings.ini");
+        fs::write(&ini, "[ScalabilityGroups]\r\nsg.TextureQuality=2\r\nsg.ShadowQuality=3\r\n").unwrap();
+        assert_eq!(lower_textures(root, "PioneerGame.exe").unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(&ini).unwrap(),
+            "[ScalabilityGroups]\r\nsg.TextureQuality=1\r\nsg.ShadowQuality=3\r\n"
+        );
+        assert_eq!(lower_textures(root, "PioneerGame.exe").unwrap(), 0);
+        assert!(lower_textures(root, "PioneerGame.exe").is_err(), "déjà au plus bas");
+        assert!(lower_textures(root, "Other.exe").is_err());
     }
 
     fn steam() -> tempfile::TempDir {

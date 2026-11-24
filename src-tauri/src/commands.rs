@@ -683,6 +683,9 @@ pub async fn performance_fix(panel: State<'_, Arc<Panel>>, fixes: Vec<Fix>) -> R
         if fixes.contains(&Fix::Performance) && power_profiles {
             SystemExec::default().run_ok("powerprofilesctl", &["set".into(), "performance".into()])?;
         }
+        if fixes.contains(&Fix::GameTextures) {
+            panel.lower_game_textures()?;
+        }
         if fixes.contains(&Fix::LowLatency) {
             panel.reset_low_latency()?;
         }

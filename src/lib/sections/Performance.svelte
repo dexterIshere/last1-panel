@@ -86,6 +86,17 @@
   let confirmRestart = $state(false);
   // Mise à jour complète : dite avant (paquets, bureau, noyau, pilote).
   let confirmUpdate = $state<string | null>(null);
+  /** Corrections lancées après l'accord pour la mise à jour (« Tout régler »). */
+  let afterUpdate = $state<PerfFix[]>(["system-update"]);
+  function fixAll() {
+    const update = report?.checks.find((c) => c.fix === "system-update");
+    if (update) {
+      afterUpdate = fixable;
+      confirmUpdate = update.detail;
+    } else {
+      fix(fixable);
+    }
+  }
   const fixLabel = (kind: PerfFix) =>
     ({
       "low-latency": t("Rendre la latence aux jeux", "Give latency back to games"),
@@ -107,6 +118,7 @@
       "cpu-power-limit": t("Libérer le processeur", "Unlock the CPU"),
       "gpu-power-max": t("Libérer la carte", "Unlock the card"),
       "razer-cooling": t("Refroidir en jeu", "Cool down in games"),
+      "game-textures": t("Baisser les textures d'un cran", "Lower textures one step"),
     })[kind];
   const icon = (check: PerfCheck) => ({ problem: CircleAlert, warning: TriangleAlert, info: Info, ok: Check })[check.level];
 </script>
@@ -119,9 +131,9 @@
   )}
 >
   {#snippet actions()}
-    {#if fixable.length > 1}
-      <button class="btn btn--primary" onclick={() => fix(fixable)} disabled={fixing.length > 0}>
-        {#if fixing.length > 1}<Spinner />{:else}<Wrench size={16} />{/if}{t(`Tout régler (${fixable.length})`, `Fix everything (${fixable.length})`)}
+    {#if fixable.length > 0}
+      <button class="btn btn--primary" onclick={fixAll} disabled={fixing.length > 0}>
+        {#if fixing.length > 0 && fixing.length === fixable.length}<Spinner />{:else}<Wrench size={16} />{/if}{t(`Tout régler (${fixable.length})`, `Fix everything (${fixable.length})`)}
       </button>
     {/if}
     <button class="btn" onclick={copy} disabled={!report}>
@@ -160,7 +172,7 @@
                   check.fix === "restart"
                     ? (confirmRestart = true)
                     : check.fix === "system-update"
-                      ? (confirmUpdate = check.detail)
+                      ? ((afterUpdate = ["system-update"]), (confirmUpdate = check.detail))
                       : fix([check.fix!])}
                 disabled={fixing.length > 0}
               >
@@ -295,9 +307,12 @@
     confirmLabel={t("Mettre à jour", "Update")}
     onconfirm={() => {
       confirmUpdate = null;
-      fix(["system-update"]);
+      fix(afterUpdate);
     }}
-    oncancel={() => (confirmUpdate = null)}
+    oncancel={() => {
+      confirmUpdate = null;
+      afterUpdate = ["system-update"];
+    }}
   >
     <p>{confirmUpdate}</p>
     <p>
