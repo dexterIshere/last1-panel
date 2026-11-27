@@ -192,6 +192,11 @@ pub fn plan(profile: &GameProfile, context: &Context) -> Plan {
         }
     }
 
+    // Xalia (navigation à la manette dans les lanceurs, lancé par Proton à
+    // côté du jeu) : jusqu'à un demi-cœur et 0,5 Go pris pendant toute la
+    // partie (relevé chez un joueur dans ARC Raiders). Jamais lancé.
+    plan.set("PROTON_USE_XALIA", "0");
+
     // Faible latence : une seule image préparée d'avance (D3D9, D3D11, D3D12).
     if profile.low_latency != LowLatency::App {
         plan.dxvk.push("dxgi.maxFrameLatency = 1".into());
@@ -367,7 +372,7 @@ mod tests {
     fn default_profile_changes_nothing() {
         // Sans powerprofilesctl : pas de mode performance par lui.
         let plan = plan(&GameProfile::default(), &ctx(true, true, &["mangohud", "dlss-swapper"]));
-        assert_eq!(plan, Plan::default());
+        assert_eq!(plan, Plan { env: vec![("PROTON_USE_XALIA".into(), "0".into())], ..Default::default() });
     }
 
     #[test]
@@ -462,6 +467,7 @@ mod tests {
         assert_eq!(get(&vars, "VKD3D_SWAPCHAIN_PRESENT_MODE").as_deref(), Some("IMMEDIATE"));
         assert_eq!(get(&vars, "VKD3D_SWAPCHAIN_LATENCY_FRAMES").as_deref(), Some("1"));
         assert_eq!(get(&vars, "DXVK_NVAPI_VKREFLEX").as_deref(), Some("1"));
+        assert_eq!(get(&vars, "PROTON_USE_XALIA").as_deref(), Some("0"));
         assert_eq!(get(&vars, "__GL_SYNC_TO_VBLANK").as_deref(), Some("0"));
         assert_eq!(get(&vars, "__GL_LOG_MAX_ANISO").as_deref(), Some("4"));
         assert_eq!(get(&vars, "NVPRESENT_ENABLE_SMOOTH_MOTION").as_deref(), Some("1"));
@@ -485,7 +491,10 @@ mod tests {
             Some("render_preset_latest")
         );
         // Rien de NVIDIA sur une carte AMD.
-        assert!(env(&plan(&profile, &ctx(true, false, &[]))).is_empty());
+        assert_eq!(
+            env(&plan(&profile, &ctx(true, false, &[]))),
+            vec![("PROTON_USE_XALIA".to_string(), "0".to_string())]
+        );
     }
 
     #[test]
@@ -549,7 +558,10 @@ mod tests {
         assert!(!get(&vars, "MANGOHUD_CONFIG").unwrap().contains("alpha=0"));
         // Sans MangoHud : rien.
         context.tools.clear();
-        assert_eq!(super::plan(&GameProfile::default(), &context), Plan::default());
+        assert_eq!(
+            super::plan(&GameProfile::default(), &context),
+            Plan { env: vec![("PROTON_USE_XALIA".into(), "0".into())], ..Default::default() }
+        );
     }
 
     #[test]
