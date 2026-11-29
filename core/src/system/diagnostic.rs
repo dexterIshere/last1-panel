@@ -1612,20 +1612,18 @@ pub fn run(src: &Sources) -> Report {
     if !real.is_empty() && gpu_bound.len() * 2 > real.len() {
         let mut remedies: Vec<String> = Vec::new();
         let mut fix = None;
-        // Limite de puissance sous le maximum que la carte accepte : lue sur
-        // la carte maintenant (le bouton a pu la changer depuis les parties),
-        // sinon celle de la dernière partie qui l'a relevée.
+        // Limite de puissance sous le maximum que la carte accepte : la plus
+        // haute de maintenant (le bouton a pu la monter depuis les parties) et
+        // des parties (hors jeu, Dynamic Boost la redescend : 110 W au
+        // bureau, 130 W en jeu sur un portable).
         let now = crate::system::game_context::sample(src.sys, src.exec, src.gpus);
-        let below = now
-            .gpu_power_limit
-            .zip(now.gpu_power_limit_max)
-            .or_else(|| {
-                gpu_bound.iter().find_map(|s| {
-                    let c = s.context.as_ref()?;
-                    c.gpu_power_limit.zip(c.gpu_power_limit_max)
-                })
-            })
-            .filter(|(limit, max)| *max > limit + 1.0);
+        let below = std::iter::once(now.gpu_power_limit.zip(now.gpu_power_limit_max))
+            .chain(
+                gpu_bound.iter().map(|s| s.context.as_ref().and_then(|c| c.gpu_power_limit.zip(c.gpu_power_limit_max))),
+            )
+            .flatten()
+            .reduce(|(limit, max), (l, m)| (limit.max(l), max.max(m)))
+            .filter(|(limit, max)| *max > limit * 1.05);
         if let Some((limit, max)) = below {
             fix = Some(Fix::GpuPowerMax);
             remedies.push(t(
@@ -1913,11 +1911,10 @@ fn session_details(s: &GameSession) -> Vec<String> {
         details
             .push(t(&format!("processeur limité à {limit} W{short}"), &format!("CPU limited to {limit} W{short_en}")));
     }
+    // Le compte additionne chaque cœur à chaque instant : des millions, qui
+    // ne disent rien de plus que « oui ».
     if c.cpu_thermal_throttles > 0 {
-        details.push(t(
-            &format!("processeur bridé par la chaleur {} fois", c.cpu_thermal_throttles),
-            &format!("CPU throttled by heat {} times", c.cpu_thermal_throttles),
-        ));
+        details.push(t("processeur bridé par la chaleur", "CPU throttled by heat"));
     }
     if let Some(razer) = &c.razer {
         details.push(format!("Razer {razer}"));
@@ -2541,7 +2538,7 @@ mod tests {
              processeur jusqu'à 97 °C, 3100 MHz en moyenne ; processeur 35.2 W ; mode du PC balanced ; \
              processeur en balance_performance ; limite de la carte 80 W sur 125 W possibles ; \
              carte freinée : limite de puissance ; processeur limité à 35 W, 90 W en pointe ; \
-             processeur bridé par la chaleur 12 fois ; Razer mode 4/4, processeur 3, carte 2 ; \
+             processeur bridé par la chaleur ; Razer mode 4/4, processeur 3, carte 2 ; \
              processeur pris par PioneerGame.exe 520 %, fossilize_repla 300 % ; Steam compilait des shaders ; échange jusqu'à 9.5 Go en mémoire compressée, 0 Go sur le disque ; \
              mémoire prise par PioneerGame.exe 9.8 Go ; \
              rangé en mémoire compressée : discord 1.2 Go ; \

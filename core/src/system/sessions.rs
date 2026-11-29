@@ -112,7 +112,14 @@ fn timeline(rows: &[Row], elapsed_ns: f64, generated: bool) -> Vec<Point> {
             let p99 = frametimes[((frametimes.len() as f64 * 0.99) as usize).min(frametimes.len() - 1)];
             Point {
                 minute: round((i as f64 + 0.5) * width / 60e9),
-                fps: if generated { 0.0 } else { round(mean(&slice.iter().map(|row| row.fps).collect::<Vec<_>>())) },
+                // Comme la moyenne de la partie : images comptées sur le temps
+                // écoulé. La moyenne des i/s instantanés s'envole dès que des
+                // images collées (Lossless Scaling) tombent dans les relevés.
+                fps: if generated {
+                    0.0
+                } else {
+                    round(1000.0 * frametimes.len() as f64 / frametimes.iter().sum::<f64>())
+                },
                 fps_low: round(1000.0 / p99),
                 cpu_load: round(mean(&slice.iter().filter_map(|row| row.cpu).collect::<Vec<_>>())),
                 gpu_load: round(mean(&slice.iter().filter_map(|row| row.gpu).collect::<Vec<_>>())),
@@ -530,7 +537,7 @@ mod tests {
         assert_eq!(session.timeline.len(), 12);
         assert_eq!(
             session.timeline[0],
-            Point { minute: 0.1, fps: 60.0, fps_low: 50.0, cpu_load: 45.0, gpu_load: 60.0 }
+            Point { minute: 0.1, fps: 58.3, fps_low: 50.0, cpu_load: 45.0, gpu_load: 60.0 }
         );
         assert_eq!(session.timeline[11].fps_low, 20.0);
     }
@@ -680,6 +687,26 @@ mod tests {
         // Sans génération : rien d'écarté.
         let rows: Vec<_> = (0..600).map(|i| (90.0, 11.1, 50.0, 70.0, (i + 1) * 100_000_000)).collect();
         assert!(!summarize("Game.exe_2026-11-05_00-00-00", &log(&rows)).unwrap().generated_frames);
+    }
+
+    #[test]
+    fn timeline_matches_the_average_when_some_frames_are_glued() {
+        // Une image collée sur dix (0,1 ms, soit 10 000 i/s instantanés) : la
+        // courbe reste à la moyenne de la partie, pas à 1 000 i/s et plus.
+        let rows: Vec<_> = (0..3000)
+            .map(|i| {
+                let (fps, frametime) = if i % 10 == 0 { (10000.0, 0.1) } else { (125.0, 8.0) };
+                (fps, frametime, 50.0, 70.0, (i + 1) * 100_000_000)
+            })
+            .collect();
+        let session = summarize("PioneerGame_2026-11-05_00-00-00", &log(&rows)).unwrap();
+        assert!(!session.generated_frames);
+        assert!(
+            session.timeline.iter().all(|point| (point.fps - session.fps_average).abs() < 2.0),
+            "{} {:?}",
+            session.fps_average,
+            session.timeline
+        );
     }
 
     #[test]
