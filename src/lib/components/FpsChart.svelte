@@ -15,6 +15,8 @@
   /** Images par seconde inconnues (génération d'images au-dessus de la
    *  mesure : toutes à 0) : le 1 % seul. */
   const lowsOnly = $derived(points.every((p) => p.fps === 0));
+  // Carte à 0 % tout du long : MangoHud ne la lit pas, rien à montrer.
+  const gpuRead = $derived(points.some((p) => p.gpuLoad > 0));
   /** Haut de l'échelle : un multiple de 30 au-dessus du plus haut. */
   const top = $derived(
     Math.max(30, Math.ceil(Math.max(...points.map((p) => Math.max(p.fps, p.fpsLow)), 1) / 30) * 30),
@@ -89,7 +91,7 @@
           <span><span class="legend__swatch legend__swatch--fps"></span>{t("Images/s", "FPS")} <b class="mono">{num(hovered.fps)}</b></span>
         {/if}
         <span><span class="legend__swatch legend__swatch--low"></span>1 % <b class="mono">{num(hovered.fpsLow)}</b></span>
-        <span class="tip__muted">{t("Processeur", "CPU")} {num(hovered.cpuLoad)} % · {t("Carte", "GPU")} {num(hovered.gpuLoad)} %</span>
+        <span class="tip__muted">{t("Processeur", "CPU")} {num(hovered.cpuLoad)} %{#if gpuRead} · {t("Carte", "GPU")} {num(hovered.gpuLoad)} %{/if}</span>
       </div>
     {/if}
   </div>

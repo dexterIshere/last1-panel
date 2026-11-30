@@ -56,6 +56,20 @@ pub struct GameContext {
     /// manquer (carte trop récente pour lui, mauvaise carte lue).
     pub gpu_busy: Option<f64>,
     pub gpu_busy_samples: u32,
+    /// Ce que le pilote AMD dit de la carte pendant la partie : puissance
+    /// moyenne et la plus haute (W), température la plus haute (°C),
+    /// fréquence moyenne (MHz). MangoHud lit mal les cartes trop récentes
+    /// pour lui (RX 9070 : 0 %, 600 MHz, 33 W en plein jeu).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_power_average: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_power_peak: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_temp_peak: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_clock_average: Option<f64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub gpu_card_samples: u32,
     /// Mémoire de la carte des jeux (Go).
     pub gpu_vram_total: Option<f64>,
     /// Portable Razer : ce que dit son contrôleur pendant la partie
@@ -112,6 +126,15 @@ pub struct Sample {
     /// Charge de la carte des jeux (%) et sa mémoire (Go).
     pub gpu_busy: Option<f64>,
     pub gpu_vram_total: Option<f64>,
+    /// Carte AMD, lue au pilote : puissance (W), température (°C),
+    /// fréquence (MHz).
+    pub gpu_power: Option<f64>,
+    pub gpu_temp: Option<f64>,
+    pub gpu_clock: Option<f64>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 impl GameContext {
@@ -127,6 +150,21 @@ impl GameContext {
             let n = f64::from(self.gpu_busy_samples);
             self.gpu_busy = Some((self.gpu_busy.unwrap_or(0.0) * n + busy) / (n + 1.0));
             self.gpu_busy_samples += 1;
+        }
+        // Un relevé de la carte compte quand sa puissance est lue.
+        if let Some(power) = sample.gpu_power {
+            let n = f64::from(self.gpu_card_samples);
+            let average = |old: Option<f64>, new: Option<f64>| match (old, new) {
+                (old, Some(new)) => Some((old.unwrap_or(new) * n + new) / (n + 1.0)),
+                (old, None) => old,
+            };
+            self.gpu_power_average = average(self.gpu_power_average, Some(power));
+            self.gpu_clock_average = average(self.gpu_clock_average, sample.gpu_clock);
+            self.gpu_power_peak = Some(self.gpu_power_peak.unwrap_or(0.0).max(power));
+            if let Some(temp) = sample.gpu_temp {
+                self.gpu_temp_peak = Some(self.gpu_temp_peak.unwrap_or(0.0).max(temp));
+            }
+            self.gpu_card_samples += 1;
         }
         self.on_battery |= sample.on_battery;
         if let Some(profile) = &sample.platform_profile {
@@ -289,15 +327,24 @@ pub fn sample(sys: &Path, exec: &dyn Exec, gpus: &[Gpu]) -> Sample {
                 .flatten()
                 .next()
                 .map(|entry| entry.path());
-            let watts = |name: &str| {
+            // hwmon : µW, m°C et Hz.
+            let value = |name: &str, unit: f64| {
                 hwmon
                     .as_ref()
                     .and_then(|dir| read(&dir.join(name)))
                     .and_then(|v| v.parse::<f64>().ok())
-                    .map(|uw| uw / 1e6)
+                    .map(|v| v / unit)
             };
-            sample.gpu_power_limit = watts("power1_cap");
-            sample.gpu_power_limit_max = watts("power1_cap_max");
+            sample.gpu_power_limit = value("power1_cap", 1e6);
+            sample.gpu_power_limit_max = value("power1_cap_max", 1e6);
+            // power1_average sur les anciennes cartes, power1_input sur les
+            // récentes ; temp1 : la température de la carte (edge), comme
+            // MangoHud ; freq1 : la fréquence du cœur.
+            let round = |v: f64| (v * 10.0).round() / 10.0;
+            sample.gpu_power =
+                value("power1_average", 1e6).or_else(|| value("power1_input", 1e6)).filter(|w| *w > 0.0).map(round);
+            sample.gpu_temp = value("temp1_input", 1e3).map(f64::round);
+            sample.gpu_clock = value("freq1_input", 1e6).map(f64::round).filter(|mhz| *mhz > 0.0);
         }
         _ => {}
     }
@@ -452,6 +499,7 @@ mod tests {
                 cpu_throttle_count: Some(15),
                 gpu_busy: Some(97.0),
                 gpu_vram_total: Some(8.0),
+                ..Sample::default()
             }
         );
         // Deux relevés : rien en double, la limite la plus haute gardée.
@@ -477,6 +525,40 @@ mod tests {
         assert!(!super::sample(sys, &exec, &gpus).on_battery);
         let desktop = tempfile::tempdir().unwrap();
         assert!(!super::sample(desktop.path(), &FakeExec::new(), &[]).on_battery);
+    }
+
+    #[test]
+    fn amd_card_is_read_from_its_driver() {
+        // RX 9070 XT (card1) à côté de la puce du processeur (card0).
+        let dir = tempfile::tempdir().unwrap();
+        let sys = dir.path();
+        let card = sys.join("bus/pci/devices/0000:03:00.0");
+        write(card.join("gpu_busy_percent"), "68\n");
+        write(card.join("hwmon/hwmon3/power1_cap"), "340000000\n");
+        write(card.join("hwmon/hwmon3/power1_cap_max"), "374000000\n");
+        write(card.join("hwmon/hwmon3/power1_input"), "251000000\n");
+        write(card.join("hwmon/hwmon3/temp1_input"), "61000\n");
+        write(card.join("hwmon/hwmon3/freq1_input"), "2910000000\n");
+        let gpus =
+            [gpu(Vendor::Amd, "0000:7c:00.0", true, true, false), gpu(Vendor::Amd, "0000:03:00.0", false, false, true)];
+        let sample = sample(sys, &FakeExec::new(), &gpus);
+        assert_eq!(
+            (sample.gpu_busy, sample.gpu_power_limit, sample.gpu_power_limit_max),
+            (Some(68.0), Some(340.0), Some(374.0))
+        );
+        assert_eq!((sample.gpu_power, sample.gpu_temp, sample.gpu_clock), (Some(251.0), Some(61.0), Some(2910.0)));
+        let mut context = GameContext::default();
+        context.add(&sample);
+        context.add(&Sample {
+            gpu_power: Some(231.0),
+            gpu_temp: Some(64.0),
+            gpu_clock: Some(2810.0),
+            ..sample.clone()
+        });
+        assert_eq!(
+            (context.gpu_power_average, context.gpu_power_peak, context.gpu_temp_peak, context.gpu_clock_average),
+            (Some(241.0), Some(251.0), Some(64.0), Some(2860.0))
+        );
     }
 
     #[test]

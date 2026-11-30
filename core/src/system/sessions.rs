@@ -147,11 +147,19 @@ pub fn recent(dir: &Path, count: usize) -> Vec<GameSession> {
         .filter_map(|path| {
             let mut session = summary(path)?;
             session.context = game_context::load(path);
-            // MangoHud n'a pas lu la carte : la charge relevée par le service.
+            // MangoHud n'a pas lu la carte (0 %, 600 MHz, 33 W sur une RX 9070
+            // en plein jeu) : ce que le service a lu au pilote, ou rien.
             if session.limit == "?"
-                && let Some(busy) = session.context.as_ref().and_then(|c| c.gpu_busy)
+                && let Some(c) = &session.context
             {
-                session.limit = if busy >= 80.0 { "gpu" } else { "cpu" };
+                if let Some(busy) = c.gpu_busy {
+                    session.limit = if busy >= 80.0 { "gpu" } else { "cpu" };
+                    session.gpu_load = (busy * 10.0).round() / 10.0;
+                }
+                session.gpu_clock = c.gpu_clock_average.map(f64::round).unwrap_or(0.0);
+                session.gpu_power = c.gpu_power_average.map(|w| (w * 10.0).round() / 10.0).unwrap_or(0.0);
+                session.gpu_power_max = c.gpu_power_peak.unwrap_or(0.0);
+                session.gpu_temp_max = c.gpu_temp_peak.unwrap_or(0.0);
             }
             Some(session)
         })
@@ -707,6 +715,36 @@ mod tests {
             session.fps_average,
             session.timeline
         );
+    }
+
+    #[test]
+    fn card_unread_by_mangohud_takes_what_the_driver_said() {
+        // RX 9070 XT : MangoHud lit 0 %, 600 MHz, 33 W ; le service a lu
+        // la carte au pilote pendant la partie.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PioneerGame_2026-11-29_15-39-00.csv");
+        let rows: Vec<_> = (0..900).map(|i| (160.0, 6.25, 45.0, 0.0, (i + 1) * 100_000_000)).collect();
+        fs::write(&path, log(&rows)).unwrap();
+        let mut context = GameContext::default();
+        for (busy, power, clock) in [(70.0, 250.0, 2900.0), (64.0, 230.0, 2800.0)] {
+            context.add(&game_context::Sample {
+                gpu_busy: Some(busy),
+                gpu_power: Some(power),
+                gpu_temp: Some(61.0),
+                gpu_clock: Some(clock),
+                ..Default::default()
+            });
+        }
+        game_context::save(&path, &context);
+        let session = &recent(dir.path(), 5)[0];
+        assert_eq!(session.limit, "cpu");
+        assert_eq!((session.gpu_load, session.gpu_clock), (67.0, 2850.0));
+        assert_eq!((session.gpu_power, session.gpu_power_max, session.gpu_temp_max), (240.0, 250.0, 61.0));
+
+        // Rien lu au pilote : pas de faux chiffres.
+        game_context::save(&path, &GameContext { gpu_busy: Some(67.0), gpu_busy_samples: 1, ..Default::default() });
+        let session = &recent(dir.path(), 5)[0];
+        assert_eq!((session.gpu_clock, session.gpu_power, session.gpu_temp_max), (0.0, 0.0, 0.0));
     }
 
     #[test]

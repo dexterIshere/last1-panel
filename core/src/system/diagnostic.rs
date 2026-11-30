@@ -2526,6 +2526,7 @@ mod tests {
                 memory_users: vec!["PioneerGame.exe 9.8 Go".into()],
                 steam_shaders: true,
                 input_changes: vec!["12.5 souris Logitech USB Receiver (récepteur USB 046d:c547) débranché(e)".into()],
+                ..Default::default()
             }),
             details: Vec::new(),
             timeline: Vec::new(),
