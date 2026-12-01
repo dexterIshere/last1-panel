@@ -858,7 +858,8 @@ fn watch_game() {
     use last1_panel_core::system::cpu_users;
     let mut procs = cpu_users::snapshot(proc_dir);
     let mut procs_at = std::time::Instant::now();
-    let mut cpu_peak: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    // Par programme : le plus fort sur 20 s, et le plus de processus vus.
+    let mut cpu_peak: std::collections::BTreeMap<String, (f64, usize)> = std::collections::BTreeMap::new();
     let mut steam_shaders = false;
     // Discord, navigateur… rangés en mémoire compressée quand elle se remplit
     // (system/background_memory.rs).
@@ -947,9 +948,9 @@ fn watch_game() {
         }
         let now_procs = cpu_users::snapshot(proc_dir);
         let seconds = procs_at.elapsed().as_secs_f64();
-        for (name, percent) in cpu_users::usage(&procs, &now_procs, seconds) {
+        for (name, percent, count) in cpu_users::usage(&procs, &now_procs, seconds) {
             let peak = cpu_peak.entry(name).or_default();
-            *peak = peak.max(percent);
+            *peak = (peak.0.max(percent), peak.1.max(count));
         }
         // Steam compile des shaders pendant le jeu : le jeu passe avant.
         steam_shaders |= cpu_users::shaders_to_background(proc_dir, &now_procs);
@@ -983,9 +984,17 @@ fn watch_game() {
         {
             let mut context = game_context::load(&log).unwrap_or_default();
             context.add(&game_context::sample(sys, &exec, &gpus));
-            let mut users: Vec<(&String, &f64)> = cpu_peak.iter().collect();
-            users.sort_by(|a, b| b.1.total_cmp(a.1));
-            context.cpu_users = users.iter().take(5).map(|(name, percent)| format!("{name} {percent:.0} %")).collect();
+            let mut users: Vec<(&String, &(f64, usize))> = cpu_peak.iter().collect();
+            users.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+            // « xdg-desktop-portal-gtk ×2 48 % » : deux processus de ce nom.
+            context.cpu_users = users
+                .iter()
+                .take(5)
+                .map(|(name, (percent, count))| match count {
+                    0 | 1 => format!("{name} {percent:.0} %"),
+                    n => format!("{name} ×{n} {percent:.0} %"),
+                })
+                .collect();
             context.steam_shaders |= steam_shaders;
             // La mémoire se remplit : les applications d'à côté rangées
             // d'avance, au plus toutes les 10 min.

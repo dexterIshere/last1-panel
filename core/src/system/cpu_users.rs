@@ -36,14 +36,33 @@ pub fn snapshot(proc_dir: &Path) -> Snapshot {
         .flatten()
         .filter_map(|entry| {
             let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-            Some((pid, parse_stat(&fs::read_to_string(entry.path().join("stat")).ok()?)?))
+            let (name, time, start) = parse_stat(&fs::read_to_string(entry.path().join("stat")).ok()?)?;
+            // Nom coupé à 15 lettres par le noyau : « xdg-desktop-por »
+            // ne dit pas quel portail.
+            let name = if name.len() == 15 {
+                full_name(&fs::read(entry.path().join("cmdline")).unwrap_or_default(), &name).unwrap_or(name)
+            } else {
+                name
+            };
+            Some((pid, (name, time, start)))
         })
         .collect()
 }
 
+/// Nom entier d'un programme au nom coupé : le fichier lancé (premier
+/// argument de « /proc/<pid>/cmdline », chemin Linux ou Windows), s'il
+/// commence par le nom coupé (un programme qui se renomme garde son nom).
+fn full_name(cmdline: &[u8], comm: &str) -> Option<String> {
+    let first = cmdline.split(|b| *b == 0).next()?;
+    let first = String::from_utf8_lossy(first);
+    let base = first.rsplit(['/', '\\']).next()?.trim();
+    (base.len() > comm.len() && base.starts_with(comm)).then(|| base.to_string())
+}
+
 /// Processeur pris par nom de programme entre deux relevés (en % d'un
-/// cœur : 300 % = trois cœurs), du plus gourmand au moins.
-pub fn usage(before: &Snapshot, after: &Snapshot, seconds: f64) -> Vec<(String, f64)> {
+/// cœur : 300 % = trois cœurs), du plus gourmand au moins, avec le nombre
+/// de processus de ce nom.
+pub fn usage(before: &Snapshot, after: &Snapshot, seconds: f64) -> Vec<(String, f64, usize)> {
     // SAFETY : sysconf sans effet de bord.
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
     // Au plus tous les cœurs à fond.
@@ -62,7 +81,15 @@ pub fn usage(before: &Snapshot, after: &Snapshot, seconds: f64) -> Vec<(String, 
     for percent in by_name.values_mut() {
         *percent = percent.min(cores * 100.0);
     }
-    let mut list: Vec<(String, f64)> = by_name.into_iter().filter(|(_, percent)| *percent >= 5.0).collect();
+    let count = |name: &str| after.values().filter(|(n, _, _)| n == name).count();
+    let mut list: Vec<(String, f64, usize)> = by_name
+        .into_iter()
+        .filter(|(_, percent)| *percent >= 5.0)
+        .map(|(name, percent)| {
+            let n = count(&name);
+            (name, percent, n)
+        })
+        .collect();
     list.sort_by(|a, b| b.1.total_cmp(&a.1));
     list
 }
@@ -118,10 +145,39 @@ mod tests {
         ]
         .into();
         let list = usage(&before, &after, 20.0);
-        assert_eq!(list, [("game".to_string(), 100.0), ("fossilize_repla".to_string(), 50.0)]);
+        assert_eq!(list, [("game".to_string(), 100.0, 1), ("fossilize_repla".to_string(), 50.0, 1)]);
         // Jamais plus que tous les cœurs.
         let cores = std::thread::available_parallelism().unwrap().get() as f64;
         let after: Snapshot = [(1, ("game".to_string(), 1_000_000 * ticks, 10))].into();
         assert_eq!(usage(&before, &after, 20.0)[0].1, cores * 100.0);
+    }
+
+    #[test]
+    fn cut_names_are_made_whole() {
+        let cmdline = b"/usr/lib/xdg-desktop-portal-hyprland\0--verbose\0";
+        assert_eq!(full_name(cmdline, "xdg-desktop-por").as_deref(), Some("xdg-desktop-portal-hyprland"));
+        let wine = b"C:\\Games\\ARC Raiders\\PioneerGame-Win64-Shipping.exe\0";
+        assert_eq!(full_name(wine, "PioneerGame-Win").as_deref(), Some("PioneerGame-Win64-Shipping.exe"));
+        // Un programme qui se renomme garde son nom ; un noyau n'a pas de cmdline.
+        assert_eq!(full_name(b"/usr/bin/python3\0/usr/bin/tracker\0", "tracker-miner-f"), None);
+        assert_eq!(full_name(b"", "kworker/u64:2-e"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        for (pid, comm, cmd) in [
+            (10, "xdg-desktop-por", "/usr/lib/xdg-desktop-portal-gtk"),
+            (11, "xdg-desktop-por", "/usr/lib/xdg-desktop-portal-gtk"),
+        ] {
+            let proc = dir.path().join(pid.to_string());
+            fs::create_dir_all(&proc).unwrap();
+            fs::write(proc.join("stat"), format!("{pid} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 10 5 0 0 20 0 1 0 7 0 0"))
+                .unwrap();
+            fs::write(proc.join("cmdline"), format!("{cmd}\0")).unwrap();
+        }
+        let before = snapshot(dir.path());
+        assert_eq!(before[&10].0, "xdg-desktop-portal-gtk");
+        let mut after = before.clone();
+        let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as u64;
+        after.get_mut(&10).unwrap().1 += ticks * 10;
+        assert_eq!(usage(&before, &after, 20.0), [("xdg-desktop-portal-gtk".to_string(), 50.0, 2)]);
     }
 }
