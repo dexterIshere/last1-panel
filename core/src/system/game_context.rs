@@ -90,6 +90,35 @@ pub struct GameContext {
     /// Ce qui a pris le plus de mémoire pendant la partie (au plus fort, en
     /// mémoire et dans l'échange) : « PioneerGame.exe 9.8 Go ».
     pub memory_users: Vec<String>,
+    /// Pages relues depuis l'échange depuis le démarrage du PC (pswpin),
+    /// chaque minute : (minute de la partie, compteur). Ce qui dit, au fil
+    /// d'une longue partie, si le jeu attend l'échange.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub swap_in: Vec<(f64, u64)>,
+}
+
+/// Relevés d'échange gardés : un jour de jeu ; au-delà, un sur deux.
+const SWAP_IN_KEPT: usize = 1440;
+
+impl GameContext {
+    pub fn add_swap_in(&mut self, minute: f64, pages: u64) {
+        if self.swap_in.len() >= SWAP_IN_KEPT {
+            self.swap_in = self.swap_in.iter().step_by(2).copied().collect();
+        }
+        self.swap_in.push(((minute * 10.0).round() / 10.0, pages));
+    }
+}
+
+/// Pages relues depuis l'échange depuis le démarrage (/proc/vmstat).
+pub fn swap_ins(vmstat: &str) -> Option<u64> {
+    vmstat.lines().find_map(|line| line.strip_prefix("pswpin ")?.trim().parse().ok())
+}
+
+/// Minutes depuis le début du journal (sa création) : l'horloge de sa
+/// courbe.
+pub fn minute_in(log: &Path) -> Option<f64> {
+    let created = fs::metadata(log).and_then(|m| m.created()).ok()?;
+    Some(SystemTime::now().duration_since(created).ok()?.as_secs_f64() / 60.0)
 }
 
 /// Échange utilisé maintenant (Go) : zram et disque (/proc/swaps).
@@ -559,6 +588,19 @@ mod tests {
             (context.gpu_power_average, context.gpu_power_peak, context.gpu_temp_peak, context.gpu_clock_average),
             (Some(241.0), Some(251.0), Some(64.0), Some(2860.0))
         );
+    }
+
+    #[test]
+    fn swap_read_back_is_counted_and_kept_for_a_whole_day() {
+        assert_eq!(swap_ins("pgpgout 12\npswpin 4521\npswpout 9000\n"), Some(4521));
+        assert_eq!(swap_ins("pgpgin 1\n"), None);
+        let mut context = GameContext::default();
+        for minute in 0..3000 {
+            context.add_swap_in(f64::from(minute), u64::from(minute as u32));
+        }
+        assert!(context.swap_in.len() <= SWAP_IN_KEPT);
+        assert_eq!(context.swap_in.first().unwrap().0, 0.0);
+        assert_eq!(context.swap_in.last().unwrap().0, 2999.0);
     }
 
     #[test]

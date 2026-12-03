@@ -74,7 +74,7 @@ pub struct GameSession {
 
 /// Un moment de la partie : moyenne d'une tranche du journal.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct Point {
     /// Minutes depuis le début.
     pub minute: f64,
@@ -83,21 +83,46 @@ pub struct Point {
     pub fps_low: f64,
     pub cpu_load: f64,
     pub gpu_load: f64,
+    /// Mémoire au plus haut dans la tranche (Go ; 0 : inconnue) : vive,
+    /// échange (zram compris), celle du jeu, celle de la carte. Ce qui dit,
+    /// sur une longue partie, si le jeu ralentit parce que la mémoire se
+    /// remplit.
+    pub ram_used: f64,
+    pub swap_used: f64,
+    pub game_rss: f64,
+    pub vram_used: f64,
+    /// Moyennes de la tranche (MHz, °C ; 0 : inconnues).
+    pub gpu_clock: f64,
+    pub gpu_temp: f64,
+    pub cpu_mhz: f64,
+    pub cpu_temp: f64,
+    /// Images de plus de 50 ms pendant le jeu dans la tranche.
+    #[serde(rename = "spikes50")]
+    pub spikes_50: u32,
+    /// Pages relues depuis l'échange pendant la tranche (/proc/vmstat,
+    /// pswpin, relevé chaque minute par le service) : le jeu attend alors
+    /// le disque ou la décompression.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap_in: Option<u64>,
 }
 
 /// Le journal découpé en tranches égales (10 s au moins).
 /// `generated` : génération d'images au-dessus de la mesure, images par
-/// seconde inconnues (0), le 1 % bas seul.
-fn timeline(rows: &[Row], elapsed_ns: f64, generated: bool) -> Vec<Point> {
+/// seconde inconnues (0), le 1 % bas seul. `played` : lignes de jeu (ni
+/// chargement ni menu), pour les saccades.
+fn timeline(rows: &[Row], played: &[bool], elapsed_ns: f64, generated: bool) -> Vec<Point> {
     if elapsed_ns <= 0.0 || rows.iter().all(|row| row.at.is_none()) {
         return Vec::new();
     }
     let width = (elapsed_ns / 60.0).max(10e9);
     let count = (elapsed_ns / width).ceil().max(1.0) as usize;
     let mut slices: Vec<Vec<&Row>> = vec![Vec::new(); count];
-    for row in rows {
+    let mut spikes = vec![0u32; count];
+    for (row, played) in rows.iter().zip(played) {
         if let Some(at) = row.at {
-            slices[((at / width) as usize).min(count - 1)].push(row);
+            let i = ((at / width) as usize).min(count - 1);
+            slices[i].push(row);
+            spikes[i] += u32::from(*played && row.frametime > 50.0);
         }
     }
     let round = |v: f64| (v * 10.0).round() / 10.0;
@@ -110,6 +135,9 @@ fn timeline(rows: &[Row], elapsed_ns: f64, generated: bool) -> Vec<Point> {
             let mut frametimes: Vec<f64> = slice.iter().map(|row| row.frametime).collect();
             frametimes.sort_by(f64::total_cmp);
             let p99 = frametimes[((frametimes.len() as f64 * 0.99) as usize).min(frametimes.len() - 1)];
+            let average =
+                |f: fn(&Row) -> Option<f64>| round(mean(&slice.iter().filter_map(|row| f(row)).collect::<Vec<_>>()));
+            let peak = |f: fn(&Row) -> Option<f64>| round(slice.iter().filter_map(|row| f(row)).fold(0.0, f64::max));
             Point {
                 minute: round((i as f64 + 0.5) * width / 60e9),
                 // Comme la moyenne de la partie : images comptées sur le temps
@@ -123,9 +151,44 @@ fn timeline(rows: &[Row], elapsed_ns: f64, generated: bool) -> Vec<Point> {
                 fps_low: round(1000.0 / p99),
                 cpu_load: round(mean(&slice.iter().filter_map(|row| row.cpu).collect::<Vec<_>>())),
                 gpu_load: round(mean(&slice.iter().filter_map(|row| row.gpu).collect::<Vec<_>>())),
+                ram_used: peak(|row| row.ram),
+                swap_used: peak(|row| row.swap),
+                game_rss: peak(|row| row.rss),
+                vram_used: peak(|row| row.vram),
+                gpu_clock: average(|row| row.clock).round(),
+                gpu_temp: average(|row| row.gpu_temp),
+                cpu_mhz: average(|row| row.cpu_mhz).round(),
+                cpu_temp: average(|row| row.cpu_temp),
+                spikes_50: spikes[i],
+                swap_in: None,
             }
         })
         .collect()
+}
+
+/// Pages relues depuis l'échange dans chaque tranche de la courbe, d'après
+/// le compteur relevé chaque minute par le service (minute, pswpin) ; rien
+/// pour une tranche couverte à moins de moitié par les relevés.
+fn add_swap_in(timeline: &mut [Point], minutes: f64, counter: &[(f64, u64)]) {
+    let (Some(first), Some(last)) = (counter.first(), counter.last()) else { return };
+    if counter.len() < 2 {
+        return;
+    }
+    // Valeur du compteur à une minute donnée, entre deux relevés.
+    let at = |minute: f64| -> f64 {
+        let next = counter.partition_point(|(m, _)| *m < minute).clamp(1, counter.len() - 1);
+        let ((m0, v0), (m1, v1)) = (counter[next - 1], counter[next]);
+        let (v0, v1) = (v0 as f64, v1.max(v0) as f64);
+        if m1 > m0 { v0 + (v1 - v0) * ((minute - m0) / (m1 - m0)).clamp(0.0, 1.0) } else { v1 }
+    };
+    let width = (minutes / 60.0).max(10.0 / 60.0);
+    for point in timeline {
+        let start = (point.minute - width / 2.0).max(first.0);
+        let end = (point.minute + width / 2.0).min(last.0);
+        if end - start >= width / 2.0 {
+            point.swap_in = Some((at(end) - at(start)).max(0.0).round() as u64);
+        }
+    }
 }
 
 /// Les `count` dernières parties d'au moins une minute, de la plus récente à
@@ -160,6 +223,9 @@ pub fn recent(dir: &Path, count: usize) -> Vec<GameSession> {
                 session.gpu_power = c.gpu_power_average.map(|w| (w * 10.0).round() / 10.0).unwrap_or(0.0);
                 session.gpu_power_max = c.gpu_power_peak.unwrap_or(0.0);
                 session.gpu_temp_max = c.gpu_temp_peak.unwrap_or(0.0);
+            }
+            if let Some(c) = &session.context {
+                add_swap_in(&mut session.timeline, session.minutes, &c.swap_in);
             }
             Some(session)
         })
@@ -261,6 +327,8 @@ struct Row {
     vram: Option<f64>,
     ram: Option<f64>,
     swap: Option<f64>,
+    /// Mémoire du jeu (Go).
+    rss: Option<f64>,
 }
 
 impl Row {
@@ -352,6 +420,7 @@ pub fn summarize(name: &str, text: &str) -> Option<GameSession> {
             vram: known(column("gpu_vram_used")),
             ram: known(column("ram_used")),
             swap: at(column("swap_used")),
+            rss: known(column("process_rss")),
         });
         if let Some(e) = at(elapsed_col) {
             elapsed_ns = elapsed_ns.max(e);
@@ -483,7 +552,12 @@ pub fn summarize(name: &str, text: &str) -> Option<GameSession> {
         cpu_power: round(mean(&used.iter().filter_map(|row| row.cpu_power).collect::<Vec<f64>>())),
         context: None,
         details: Vec::new(),
-        timeline: timeline(&rows, elapsed_ns, generated_frames),
+        timeline: timeline(
+            &rows,
+            &(0..rows.len()).map(|i| !skipped(i)).collect::<Vec<_>>(),
+            elapsed_ns,
+            generated_frames,
+        ),
     })
 }
 
@@ -545,9 +619,28 @@ mod tests {
         assert_eq!(session.timeline.len(), 12);
         assert_eq!(
             session.timeline[0],
-            Point { minute: 0.1, fps: 58.3, fps_low: 50.0, cpu_load: 45.0, gpu_load: 60.0 }
+            Point {
+                minute: 0.1,
+                fps: 58.3,
+                fps_low: 50.0,
+                cpu_load: 45.0,
+                gpu_load: 60.0,
+                ram_used: 14.2,
+                swap_used: 0.0,
+                game_rss: 6.3,
+                vram_used: 7.1,
+                gpu_clock: 2610.0,
+                gpu_temp: 66.0,
+                cpu_mhz: 5100.0,
+                cpu_temp: 70.0,
+                spikes_50: 0,
+                swap_in: None,
+            }
         );
         assert_eq!(session.timeline[11].fps_low, 20.0);
+        // La dernière image (50 ms tout juste) n'est pas une saccade de plus
+        // de 50 ms.
+        assert_eq!(session.timeline.iter().map(|p| p.spikes_50).sum::<u32>(), 0);
     }
 
     #[test]
@@ -745,6 +838,37 @@ mod tests {
         game_context::save(&path, &GameContext { gpu_busy: Some(67.0), gpu_busy_samples: 1, ..Default::default() });
         let session = &recent(dir.path(), 5)[0];
         assert_eq!((session.gpu_clock, session.gpu_power, session.gpu_temp_max), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn swap_read_back_is_placed_on_the_curve() {
+        // Dix minutes, un point par tranche de 10 s ; le service a relevé le
+        // compteur à 1, 5 et 9 min : 400 pages relues entre 5 et 9 min.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("PioneerGame_2026-12-03_20-00-00.csv");
+        let rows: Vec<_> = (0..6000).map(|i| (100.0, 10.0, 50.0, 90.0, (i + 1) * 100_000_000)).collect();
+        fs::write(&path, log(&rows)).unwrap();
+        let mut context = GameContext::default();
+        for (minute, pages) in [(1.0, 1000), (5.0, 1000), (9.0, 1400)] {
+            context.add_swap_in(minute, pages);
+        }
+        game_context::save(&path, &context);
+        let session = &recent(dir.path(), 5)[0];
+        let at = |minute: f64| session.timeline.iter().find(|p| (p.minute - minute).abs() < 0.05).unwrap().swap_in;
+        assert_eq!(at(0.1), None);
+        assert_eq!(at(2.9), Some(0));
+        // 10 s sur 4 min de 400 pages.
+        assert_eq!(at(7.1), Some(17));
+        assert_eq!(at(9.9), None);
+        let total: u64 = session.timeline.iter().filter_map(|p| p.swap_in).sum();
+        // Arrondi par tranche : quelques pages de plus ou de moins.
+        assert!((390..=410).contains(&total), "{total}");
+        // Dans le relevé envoyé : « swapIn », « spikes50 », « gameRss ».
+        let json = serde_json::to_string(&session.timeline[42]).unwrap();
+        assert!(
+            json.contains("\"swapIn\":") && json.contains("\"spikes50\":0") && json.contains("\"gameRss\":6.3"),
+            "{json}"
+        );
     }
 
     #[test]
