@@ -90,6 +90,8 @@ pub struct Point {
     pub ram_used: f64,
     pub swap_used: f64,
     pub game_rss: f64,
+    /// Mémoire du jeu partie dans l'échange (Go), relevée par le service.
+    pub game_swap: f64,
     pub vram_used: f64,
     /// Moyennes de la tranche (MHz, °C ; 0 : inconnues).
     pub gpu_clock: f64,
@@ -154,6 +156,7 @@ fn timeline(rows: &[Row], played: &[bool], elapsed_ns: f64, generated: bool) -> 
                 ram_used: peak(|row| row.ram),
                 swap_used: peak(|row| row.swap),
                 game_rss: peak(|row| row.rss),
+                game_swap: 0.0,
                 vram_used: peak(|row| row.vram),
                 gpu_clock: average(|row| row.clock).round(),
                 gpu_temp: average(|row| row.gpu_temp),
@@ -164,6 +167,26 @@ fn timeline(rows: &[Row], played: &[bool], elapsed_ns: f64, generated: bool) -> 
             }
         })
         .collect()
+}
+
+/// Mémoire du jeu relevée chaque minute par le service (minute, vive,
+/// échange), au milieu de chaque tranche : entre deux relevés, ou le plus
+/// proche à moins d'une minute.
+fn add_game_memory(timeline: &mut [Point], samples: &[(f64, f64, f64)]) {
+    let (Some(first), Some(last)) = (samples.first(), samples.last()) else { return };
+    for point in timeline {
+        let minute = point.minute;
+        if minute < first.0 - 1.0 || minute > last.0 + 1.0 {
+            continue;
+        }
+        let next = samples.partition_point(|s| s.0 < minute).min(samples.len() - 1);
+        let after = samples[next];
+        let before = samples[next.saturating_sub(1)];
+        let part = if after.0 > before.0 { ((minute - before.0) / (after.0 - before.0)).clamp(0.0, 1.0) } else { 1.0 };
+        let mix = |a: f64, b: f64| ((a + (b - a) * part) * 10.0).round() / 10.0;
+        point.game_rss = mix(before.1, after.1);
+        point.game_swap = mix(before.2, after.2);
+    }
 }
 
 /// Pages relues depuis l'échange dans chaque tranche de la courbe, d'après
@@ -226,6 +249,7 @@ pub fn recent(dir: &Path, count: usize) -> Vec<GameSession> {
             }
             if let Some(c) = &session.context {
                 add_swap_in(&mut session.timeline, session.minutes, &c.swap_in);
+                add_game_memory(&mut session.timeline, &c.game_memory);
             }
             Some(session)
         })
@@ -628,6 +652,7 @@ mod tests {
                 ram_used: 14.2,
                 swap_used: 0.0,
                 game_rss: 6.3,
+                game_swap: 0.0,
                 vram_used: 7.1,
                 gpu_clock: 2610.0,
                 gpu_temp: 66.0,
@@ -852,6 +877,8 @@ mod tests {
         for (minute, pages) in [(1.0, 1000), (5.0, 1000), (9.0, 1400)] {
             context.add_swap_in(minute, pages);
         }
+        context.add_game_memory(3.0, 8.0, 1.0);
+        context.add_game_memory(9.0, 11.0, 4.0);
         game_context::save(&path, &context);
         let session = &recent(dir.path(), 5)[0];
         let at = |minute: f64| session.timeline.iter().find(|p| (p.minute - minute).abs() < 0.05).unwrap().swap_in;
@@ -860,13 +887,22 @@ mod tests {
         // 10 s sur 4 min de 400 pages.
         assert_eq!(at(7.1), Some(17));
         assert_eq!(at(9.9), None);
+        // La mémoire du jeu vue par le service passe avant celle de MangoHud :
+        // à mi-chemin entre 3 et 9 min, rien avant 2 min.
+        let point = |minute: f64| session.timeline.iter().find(|p| (p.minute - minute).abs() < 0.05).unwrap();
+        assert_eq!((point(6.1).game_rss, point(6.1).game_swap), (9.6, 2.6));
+        assert_eq!((point(1.1).game_rss, point(1.1).game_swap), (6.3, 0.0));
+        assert_eq!(point(2.1).game_rss, 8.0);
         let total: u64 = session.timeline.iter().filter_map(|p| p.swap_in).sum();
         // Arrondi par tranche : quelques pages de plus ou de moins.
         assert!((390..=410).contains(&total), "{total}");
         // Dans le relevé envoyé : « swapIn », « spikes50 », « gameRss ».
         let json = serde_json::to_string(&session.timeline[42]).unwrap();
         assert!(
-            json.contains("\"swapIn\":") && json.contains("\"spikes50\":0") && json.contains("\"gameRss\":6.3"),
+            json.contains("\"swapIn\":")
+                && json.contains("\"spikes50\":0")
+                && json.contains("\"gameRss\":10.1")
+                && json.contains("\"gameSwap\":3.1"),
             "{json}"
         );
     }

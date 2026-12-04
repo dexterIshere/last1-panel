@@ -1007,9 +1007,12 @@ fn watch_game() {
                     *compressed.entry(app).or_default() += bytes;
                 }
             }
+            let minute = game_context::minute_in(&log).unwrap_or(started.elapsed().as_secs_f64() / 60.0);
             if let Some(pages) = game_context::swap_ins(&std::fs::read_to_string("/proc/vmstat").unwrap_or_default()) {
-                let minute = game_context::minute_in(&log).unwrap_or(started.elapsed().as_secs_f64() / 60.0);
                 context.add_swap_in(minute, pages);
+            }
+            if let Some((rss, swap)) = game_context::game_memory(proc_dir, &log) {
+                context.add_game_memory(minute, rss, swap);
             }
             let (zram, disk) = game_context::swap_used(&std::fs::read_to_string("/proc/swaps").unwrap_or_default());
             for (name, bytes) in background_memory::memory_users(proc_dir) {

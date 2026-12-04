@@ -95,18 +95,58 @@ pub struct GameContext {
     /// d'une longue partie, si le jeu attend l'échange.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub swap_in: Vec<(f64, u64)>,
+    /// Mémoire du jeu chaque minute : (minute, vive, dans l'échange), en Go.
+    /// MangoHud ne la note que s'il l'affiche (procmem).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub game_memory: Vec<(f64, f64, f64)>,
 }
 
-/// Relevés d'échange gardés : un jour de jeu ; au-delà, un sur deux.
+/// Relevés gardés : un jour de jeu ; au-delà, un sur deux.
 const SWAP_IN_KEPT: usize = 1440;
+
+fn keep<T: Copy>(list: &mut Vec<T>, item: T) {
+    if list.len() >= SWAP_IN_KEPT {
+        *list = list.iter().step_by(2).copied().collect();
+    }
+    list.push(item);
+}
 
 impl GameContext {
     pub fn add_swap_in(&mut self, minute: f64, pages: u64) {
-        if self.swap_in.len() >= SWAP_IN_KEPT {
-            self.swap_in = self.swap_in.iter().step_by(2).copied().collect();
-        }
-        self.swap_in.push(((minute * 10.0).round() / 10.0, pages));
+        keep(&mut self.swap_in, ((minute * 10.0).round() / 10.0, pages));
     }
+
+    pub fn add_game_memory(&mut self, minute: f64, rss: f64, swap: f64) {
+        let round = |v: f64| (v * 10.0).round() / 10.0;
+        keep(&mut self.game_memory, (round(minute), (rss * 100.0).round() / 100.0, (swap * 100.0).round() / 100.0));
+    }
+}
+
+/// Mémoire du jeu (Go), vive et dans l'échange (VmRSS, VmSwap) : celle du
+/// processus qui écrit le journal de la partie (MangoHud est chargé dans le
+/// jeu). Seuls les processus de plus de 256 Mo sont regardés.
+pub fn game_memory(proc_dir: &Path, log: &Path) -> Option<(f64, f64)> {
+    let log = fs::canonicalize(log).ok()?;
+    for entry in fs::read_dir(proc_dir).ok()?.flatten() {
+        if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(status) = fs::read_to_string(entry.path().join("status")) else { continue };
+        let kib = |key: &str| {
+            status.lines().find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<f64>().ok())
+        };
+        let Some(rss) = kib("VmRSS:").filter(|kib| *kib >= 256.0 * 1024.0) else { continue };
+        let writes_log = fs::read_dir(entry.path().join("fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == log));
+        if writes_log {
+            let go = |kib: f64| kib * 1024.0 / 1e9;
+            return Some((go(rss), go(kib("VmSwap:").unwrap_or(0.0))));
+        }
+    }
+    None
 }
 
 /// Pages relues depuis l'échange depuis le démarrage (/proc/vmstat).
@@ -601,6 +641,26 @@ mod tests {
         assert!(context.swap_in.len() <= SWAP_IN_KEPT);
         assert_eq!(context.swap_in.first().unwrap().0, 0.0);
         assert_eq!(context.swap_in.last().unwrap().0, 2999.0);
+    }
+
+    #[test]
+    fn game_memory_is_read_from_the_process_writing_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("PioneerGame_2026-12-04_12-00-00.csv");
+        fs::write(&log, "fps\n").unwrap();
+        let proc_dir = dir.path().join("proc");
+        let process = |pid: &str, rss: u64, swap: u64, writes: bool| {
+            let fd = proc_dir.join(pid).join("fd");
+            fs::create_dir_all(&fd).unwrap();
+            fs::write(proc_dir.join(pid).join("status"), format!("Name:\tx\nVmRSS:\t{rss} kB\nVmSwap:\t{swap} kB\n"))
+                .unwrap();
+            std::os::unix::fs::symlink(if writes { &log } else { dir.path() }, fd.join("3")).unwrap();
+        };
+        process("10", 9_000_000, 0, false);
+        process("20", 100_000, 0, true);
+        process("30", 11_718_750, 3_906_250, true);
+        let (rss, swap) = game_memory(&proc_dir, &log).unwrap();
+        assert_eq!(((rss * 10.0).round() / 10.0, swap), (12.0, 4.0));
     }
 
     #[test]
