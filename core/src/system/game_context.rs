@@ -111,6 +111,10 @@ pub struct GameContext {
     /// « lsfg-vk », « Last1 »). Absent : rien de reconnaissable à regarder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_generation_loaded: Option<Vec<String>>,
+    /// Réglages de lsfg-vk posés par le joueur dans ses options de
+    /// lancement (« ×3, précision 0.75, mode performance, cadence vsync »).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lsfg_settings: Option<String>,
 }
 
 /// Relevés gardés : un jour de jeu ; au-delà, un sur deux.

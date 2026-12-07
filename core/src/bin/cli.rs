@@ -285,7 +285,7 @@ fn run(command: &[String]) -> ExitCode {
             &fg_profile,
             framegen::tester(std::path::Path::new("/var/lib/gtl"), &last1_panel_core::paths::config_dir()),
             framegen::installed(&data),
-            framegen::lsfg_installed(&data),
+            framegen::lsfg_installed(&data) || smooth_motion::lsfg_env(|name| std::env::var(name).ok()),
             framegen::smooth_motion(&env, |name| std::env::var(name).ok()),
         );
         let log = decision.ok().and_then(|()| {
@@ -367,8 +367,10 @@ fn smooth_motion_decision(
     facts.wined3d = proton && var("PROTON_USE_WINED3D").is_some_and(|v| on(&v));
     facts.native_fps_limit =
         !proton && profile.fps_limit.is_some_and(|fps| fps > 0) && tools.iter().any(|t| t == "mangohud");
-    facts.lsfg = framegen::lsfg_installed(&data)
-        && smooth_motion::lsfg_targets(&last1_panel_core::paths::user_config_dir(), var, binary.as_deref());
+    // Variables de lsfg-vk : sa couche peut être rangée hors des dossiers lus.
+    facts.lsfg = smooth_motion::lsfg_env(var)
+        || framegen::lsfg_installed(&data)
+            && smooth_motion::lsfg_targets(&last1_panel_core::paths::user_config_dir(), var, binary.as_deref());
     if let Ok(driver) = &pc {
         let program = binary.as_deref().and_then(|b| b.file_name()).map(|n| n.to_string_lossy().into_owned());
         facts.failed_before = smooth_motion::failed_before(

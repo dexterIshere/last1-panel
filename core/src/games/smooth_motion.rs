@@ -291,11 +291,50 @@ pub fn game_binary(command: &[String], proton: bool) -> Option<PathBuf> {
     found.map(PathBuf::from)
 }
 
+/// lsfg-vk demandé par des variables (options de lancement du joueur) :
+/// celles de lsfg-vk 2 (`LSFGVK_ENV=1`, sa couche souvent rangée hors des
+/// dossiers habituels et ajoutée par `VK_ADD_IMPLICIT_LAYER_PATH`) et celles
+/// d'avant.
+pub fn lsfg_env(existing: impl Fn(&str) -> Option<String>) -> bool {
+    ["LSFGVK_ENV", "LSFGVK_MULTIPLIER", "LSFG_PROCESS", "ENABLE_LSFG", "LSFG_MULTIPLIER"]
+        .iter()
+        .any(|name| existing(name).is_some_and(|v| !v.trim().is_empty() && v.trim() != "0"))
+}
+
+/// Réglages de lsfg-vk lus dans ses variables : « ×3, précision 0.75, mode
+/// performance, cadence vsync ». Absent : lsfg-vk pas demandé par variables.
+pub fn lsfg_settings(existing: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if !lsfg_env(&existing) {
+        return None;
+    }
+    let get = |names: [&str; 2]| {
+        names.iter().find_map(|n| existing(n)).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    };
+    let safe =
+        |v: &String| v.len() <= 16 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-');
+    let mut parts = Vec::new();
+    if let Some(m) = get(["LSFGVK_MULTIPLIER", "LSFG_MULTIPLIER"]).filter(safe) {
+        parts.push(format!("×{m}"));
+    }
+    if let Some(flow) = get(["LSFGVK_FLOW_SCALE", "LSFG_FLOW_SCALE"]).filter(safe) {
+        parts.push(format!("précision {flow}"));
+    }
+    if get(["LSFGVK_PERFORMANCE_MODE", "LSFG_PERFORMANCE_MODE"]).is_some_and(|v| v != "0") {
+        parts.push("mode performance".into());
+    }
+    if let Some(pacing) = get(["LSFGVK_PACING_MODE", "LSFG_PACING_MODE"]).filter(safe) {
+        parts.push(format!("cadence {pacing}"));
+    }
+    if parts.is_empty() {
+        parts.push("réglages par défaut".into());
+    }
+    Some(parts.join(", "))
+}
+
 /// lsfg-vk vise ce jeu : ses variables, ou l'exécutable nommé dans sa
 /// configuration (`active_in`, ~/.config/lsfg-vk/conf.toml).
 pub fn lsfg_targets(config_home: &Path, existing: impl Fn(&str) -> Option<String>, binary: Option<&Path>) -> bool {
-    let set = |name: &str| existing(name).is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
-    if set("LSFG_PROCESS") || set("ENABLE_LSFG") || set("LSFG_MULTIPLIER") {
+    if lsfg_env(&existing) {
         return true;
     }
     let Some(name) = binary.and_then(|b| b.file_name()).map(|n| n.to_string_lossy().to_lowercase()) else {
@@ -355,6 +394,17 @@ pub fn loaded(maps: &str, libraries: &[(String, String)]) -> Vec<String> {
             out.push(name.clone());
         }
     }
+    // lsfg-vk rangé ailleurs (VK_ADD_IMPLICIT_LAYER_PATH) : sa bibliothèque
+    // se reconnaît à son nom (« liblsfg-vk-layer.so »).
+    let lsfg = maps.lines().any(|line| {
+        line.split_whitespace().nth(5).and_then(|p| Path::new(p).file_name()).is_some_and(|f| {
+            let f = f.to_string_lossy().to_lowercase();
+            f.contains("lsfg") && f.contains(".so")
+        })
+    });
+    if lsfg && !out.iter().any(|name| name == "lsfg-vk") {
+        out.push("lsfg-vk".into());
+    }
     out
 }
 
@@ -402,6 +452,9 @@ pub fn observe(context: &mut GameContext, process: &Path, libraries: &[(String, 
     }
     if context.steam_app_id.is_none() {
         context.steam_app_id = ["SteamAppId", "STEAM_COMPAT_APP_ID"].iter().find_map(|k| var(k)?.parse().ok());
+    }
+    if let Some(settings) = lsfg_settings(var) {
+        context.lsfg_settings = Some(settings);
     }
     let Ok(maps) = fs::read_to_string(process.join("maps")) else { return };
     let mut seen = context.frame_generation_loaded.take().unwrap_or_default();
@@ -463,8 +516,19 @@ pub fn summary(context: &GameContext) -> Option<(String, String)> {
             "Last1 Panel frame generation loaded in the game".into(),
         ));
     }
-    if has("lsfg-vk") {
-        return Some(("lsfg-vk chargé dans le jeu".into(), "lsfg-vk loaded in the game".into()));
+    // Lossless Scaling posé par le joueur : ses réglages, pour les comparer
+    // aux nôtres. Chargé ou demandé par variables (bibliothèque illisible).
+    if has("lsfg-vk") || context.lsfg_settings.is_some() {
+        let settings = context.lsfg_settings.as_deref().map(|s| format!(" : {s}")).unwrap_or_default();
+        let state = if has("lsfg-vk") {
+            ("chargé dans le jeu", "loaded in the game")
+        } else {
+            ("demandé par le joueur", "asked by the player")
+        };
+        return Some((
+            format!("Lossless Scaling (lsfg-vk) {}{settings}", state.0),
+            format!("Lossless Scaling (lsfg-vk) {}{settings}", state.1),
+        ));
     }
     None
 }
@@ -472,6 +536,34 @@ pub fn summary(context: &GameContext) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lsfg_vk_2_asked_by_launch_variables_is_read() {
+        // Options de lancement d'un testeur (lsfg-vk 2.0, couche rangée
+        // dans ~/Applications, 12/2026).
+        let vars = [
+            ("LSFGVK_ENV", "1"),
+            ("LSFGVK_MULTIPLIER", "3"),
+            ("LSFGVK_FLOW_SCALE", "0.75"),
+            ("LSFGVK_PERFORMANCE_MODE", "1"),
+            ("LSFGVK_PACING_MODE", "vsync"),
+        ];
+        let var = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string());
+        assert!(lsfg_env(var));
+        assert!(lsfg_targets(Path::new("/nulle-part"), var, None));
+        assert_eq!(lsfg_settings(var).as_deref(), Some("×3, précision 0.75, mode performance, cadence vsync"));
+        assert!(!lsfg_env(|_| None));
+        assert!(!lsfg_env(|n| (n == "LSFGVK_ENV").then(|| "0".into())));
+        assert_eq!(lsfg_settings(|_| None), None);
+        // Bibliothèque hors des dossiers lus : reconnue à son nom.
+        let maps = "7f00-7f01 r-xp 00000000 fd:01 42 /home/j/Applications/lsfg-vk-2.0.0/lib/liblsfg-vk-layer.so\n";
+        assert_eq!(loaded(maps, &[]), ["lsfg-vk"]);
+        let context = GameContext { lsfg_settings: lsfg_settings(var), ..Default::default() };
+        assert_eq!(
+            summary(&context).unwrap().0,
+            "Lossless Scaling (lsfg-vk) demandé par le joueur : ×3, précision 0.75, mode performance, cadence vsync"
+        );
+    }
     use crate::system::game_context;
 
     fn nvidia(device_id: u32, driver: &str) -> Gpu {
