@@ -6,5 +6,6 @@ pub mod launch;
 pub mod profile;
 pub mod shader_runs;
 pub mod shaders;
+pub mod smooth_motion;
 pub mod steam;
 pub mod vdf;

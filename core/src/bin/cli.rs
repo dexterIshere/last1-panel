@@ -21,6 +21,7 @@
 use last1_panel_core::error::CoreResult;
 use last1_panel_core::exec::SystemExec;
 use last1_panel_core::games::launch::{self, Context};
+use last1_panel_core::games::smooth_motion;
 use last1_panel_core::i18n::{self, t};
 use last1_panel_core::panel::Panel;
 use last1_panel_core::settings::Settings;
@@ -201,13 +202,18 @@ fn run(command: &[String]) -> ExitCode {
         None => settings.games.global.clone(),
     };
     let gpus = gpu::detect(&SysPaths::default());
+    let proton = launch::is_proton(command);
+    let tools: Vec<String> = ["powerprofilesctl", "systemd-inhibit", "gamemoderun", "dlss-swapper", "mangohud"]
+        .iter()
+        .filter(|tool| last1_panel_core::exec::which(tool).is_some())
+        .map(|tool| tool.to_string())
+        .collect();
+    // Smooth Motion : seulement là où il agit (games/smooth_motion.rs).
+    let smooth = smooth_motion_decision(command, proton, &profile, &gpus, &tools);
     let context = Context {
-        proton: launch::is_proton(command),
-        tools: ["powerprofilesctl", "systemd-inhibit", "gamemoderun", "dlss-swapper", "mangohud"]
-            .iter()
-            .filter(|tool| last1_panel_core::exec::which(tool).is_some())
-            .map(|tool| tool.to_string())
-            .collect(),
+        proton,
+        smooth_motion: smooth.is_ok(),
+        tools,
         logs: game_logs(),
         // Le HDR « Automatique » suit l'écran : lu par le bureau (hyprctl,
         // kscreen-doctor), dans la session de Steam.
@@ -266,8 +272,17 @@ fn run(command: &[String]) -> ExitCode {
     {
         use last1_panel_core::games::framegen;
         let data = last1_panel_core::paths::data_home();
+        // Smooth Motion voulu mais sans effet ici : la génération de Last1
+        // Panel à sa place chez un testeur, sauf s'il l'a désactivée.
+        let mut fg_profile = profile.clone();
+        if profile.smooth_motion == Some(true)
+            && fg_profile.frame_generation.is_none()
+            && matches!(smooth, Err(why) if why != smooth_motion::Why::Player)
+        {
+            fg_profile.frame_generation = Some(true);
+        }
         let decision = framegen::decide(
-            &profile,
+            &fg_profile,
             framegen::tester(std::path::Path::new("/var/lib/gtl"), &last1_panel_core::paths::config_dir()),
             framegen::installed(&data),
             framegen::lsfg_installed(&data),
@@ -286,6 +301,12 @@ fn run(command: &[String]) -> ExitCode {
             log.as_deref(),
             framegen::under_gamescope(command),
         );
+        // Ce qui est prévu, lu dans le jeu par le service de la session : le
+        // relevé de la partie dit si la génération d'images a vraiment agi.
+        let planned = smooth_motion::planned(&smooth).or_else(|| decision.is_ok().then(|| "last1".to_string()));
+        if let Some(planned) = planned {
+            env.push((smooth_motion::PLANNED.into(), planned));
+        }
     }
     log_launch(command, &env, &plan.wrappers);
 
@@ -314,6 +335,51 @@ fn run(command: &[String]) -> ExitCode {
     let error = command_for(program, &rest_refs).exec();
     eprintln!("last1-panel-cli : {program} : {error}");
     ExitCode::from(127)
+}
+
+/// Smooth Motion pour ce lancement : voulu par le joueur, et carte, pilote,
+/// couche du pilote et jeu où il agit ; sinon pourquoi non.
+fn smooth_motion_decision(
+    command: &[String],
+    proton: bool,
+    profile: &last1_panel_core::games::profile::GameProfile,
+    gpus: &[gpu::Gpu],
+    tools: &[String],
+) -> Result<String, smooth_motion::Why> {
+    use last1_panel_core::games::framegen;
+    let var = |name: &str| std::env::var(name).ok();
+    let on = |v: &str| !v.trim().is_empty() && v.trim() != "0";
+    let mut facts = smooth_motion::Launch {
+        wanted: profile.smooth_motion == Some(true),
+        player: var(smooth_motion::ENABLE).map(|v| on(&v)),
+        ..Default::default()
+    };
+    if !facts.wanted || facts.player.is_some() {
+        return smooth_motion::decide(&facts);
+    }
+    let data = last1_panel_core::paths::data_home();
+    let layer =
+        smooth_motion::layer_library(&smooth_motion::implicit_layer_dirs(&data), smooth_motion::LAYER).is_some();
+    let pc = smooth_motion::pc_supports(gpu::games_gpu(gpus), layer);
+    let binary = smooth_motion::game_binary(command, proton);
+    facts.bits = binary.as_deref().and_then(smooth_motion::binary_bits);
+    facts.gamescope = framegen::under_gamescope(command);
+    facts.wined3d = proton && var("PROTON_USE_WINED3D").is_some_and(|v| on(&v));
+    facts.native_fps_limit =
+        !proton && profile.fps_limit.is_some_and(|fps| fps > 0) && tools.iter().any(|t| t == "mangohud");
+    facts.lsfg = framegen::lsfg_installed(&data)
+        && smooth_motion::lsfg_targets(&last1_panel_core::paths::user_config_dir(), var, binary.as_deref());
+    if let Ok(driver) = &pc {
+        let program = binary.as_deref().and_then(|b| b.file_name()).map(|n| n.to_string_lossy().into_owned());
+        facts.failed_before = smooth_motion::failed_before(
+            &last1_panel_core::paths::game_logs_dir(),
+            launch::steam_app_id(var),
+            program.as_deref(),
+            driver,
+        );
+    }
+    facts.pc = Some(pc);
+    smooth_motion::decide(&facts)
 }
 
 /// Notre option de lancement sur tous les jeux Steam installés, pour tous les
@@ -873,6 +939,9 @@ fn watch_game() {
     let mut memory_peak: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
     // Par carte : la plus large, la plus rapide.
     let mut best: std::collections::BTreeMap<String, (u32, Option<f64>)> = std::collections::BTreeMap::new();
+    // Bibliothèques des générateurs d'images, reconnues dans le jeu.
+    let framegen_libs =
+        last1_panel_core::games::smooth_motion::generator_libraries(&last1_panel_core::paths::data_home());
     loop {
         std::thread::sleep(Duration::from_secs(20));
         if !steam::game_running(std::path::Path::new("/proc")) {
@@ -1011,8 +1080,13 @@ fn watch_game() {
             if let Some(pages) = game_context::swap_ins(&std::fs::read_to_string("/proc/vmstat").unwrap_or_default()) {
                 context.add_swap_in(minute, pages);
             }
-            if let Some((rss, swap)) = game_context::game_memory(proc_dir, &log) {
-                context.add_game_memory(minute, rss, swap);
+            if let Some(game) = game_context::game_process(proc_dir, &log) {
+                if let Some((rss, swap)) = game_context::game_memory(&game) {
+                    context.add_game_memory(minute, rss, swap);
+                }
+                // Génération d'images : la variable est-elle arrivée dans le
+                // jeu, sa couche s'y est-elle chargée (games/smooth_motion.rs) ?
+                last1_panel_core::games::smooth_motion::observe(&mut context, &game, &framegen_libs);
             }
             let (zram, disk) = game_context::swap_used(&std::fs::read_to_string("/proc/swaps").unwrap_or_default());
             for (name, bytes) in background_memory::memory_users(proc_dir) {

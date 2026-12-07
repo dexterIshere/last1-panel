@@ -99,6 +99,18 @@ pub struct GameContext {
     /// MangoHud ne la note que s'il l'affiche (procmem).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub game_memory: Vec<(f64, f64, f64)>,
+    /// Numéro Steam du jeu (lu dans son processus).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steam_app_id: Option<u32>,
+    /// Génération d'images prévue par le lanceur (`LAST1_FRAMEGEN`, lue dans
+    /// le processus du jeu) : « smooth-motion@<pilote> »,
+    /// « smooth-motion-off:<raison> » (games/smooth_motion.rs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_generation_planned: Option<String>,
+    /// Générateurs d'images chargés dans le jeu (« Smooth Motion »,
+    /// « lsfg-vk », « Last1 »). Absent : rien de reconnaissable à regarder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_generation_loaded: Option<Vec<String>>,
 }
 
 /// Relevés gardés : un jour de jeu ; au-delà, un sur deux.
@@ -122,31 +134,40 @@ impl GameContext {
     }
 }
 
-/// Mémoire du jeu (Go), vive et dans l'échange (VmRSS, VmSwap) : celle du
-/// processus qui écrit le journal de la partie (MangoHud est chargé dans le
-/// jeu). Seuls les processus de plus de 256 Mo sont regardés.
-pub fn game_memory(proc_dir: &Path, log: &Path) -> Option<(f64, f64)> {
+/// Le processus du jeu (`/proc/<pid>`) : celui qui écrit le journal de la
+/// partie (MangoHud est chargé dans le jeu). Seuls les processus de plus de
+/// 256 Mo sont regardés.
+pub fn game_process(proc_dir: &Path, log: &Path) -> Option<PathBuf> {
     let log = fs::canonicalize(log).ok()?;
     for entry in fs::read_dir(proc_dir).ok()?.flatten() {
         if !entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
         let Ok(status) = fs::read_to_string(entry.path().join("status")) else { continue };
-        let kib = |key: &str| {
-            status.lines().find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<f64>().ok())
-        };
-        let Some(rss) = kib("VmRSS:").filter(|kib| *kib >= 256.0 * 1024.0) else { continue };
+        if vm_kib(&status, "VmRSS:").is_none_or(|kib| kib < 256.0 * 1024.0) {
+            continue;
+        }
         let writes_log = fs::read_dir(entry.path().join("fd"))
             .into_iter()
             .flatten()
             .flatten()
             .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target == log));
         if writes_log {
-            let go = |kib: f64| kib * 1024.0 / 1e9;
-            return Some((go(rss), go(kib("VmSwap:").unwrap_or(0.0))));
+            return Some(entry.path());
         }
     }
     None
+}
+
+fn vm_kib(status: &str, key: &str) -> Option<f64> {
+    status.lines().find_map(|line| line.strip_prefix(key)?.split_whitespace().next()?.parse::<f64>().ok())
+}
+
+/// Mémoire du jeu (Go), vive et dans l'échange (VmRSS, VmSwap).
+pub fn game_memory(process: &Path) -> Option<(f64, f64)> {
+    let status = fs::read_to_string(process.join("status")).ok()?;
+    let go = |kib: f64| kib * 1024.0 / 1e9;
+    Some((go(vm_kib(&status, "VmRSS:")?), go(vm_kib(&status, "VmSwap:").unwrap_or(0.0))))
 }
 
 /// Pages relues depuis l'échange depuis le démarrage (/proc/vmstat).
@@ -659,7 +680,9 @@ mod tests {
         process("10", 9_000_000, 0, false);
         process("20", 100_000, 0, true);
         process("30", 11_718_750, 3_906_250, true);
-        let (rss, swap) = game_memory(&proc_dir, &log).unwrap();
+        let game = game_process(&proc_dir, &log).unwrap();
+        assert!(game.ends_with("30"));
+        let (rss, swap) = game_memory(&game).unwrap();
         assert_eq!(((rss * 10.0).round() / 10.0, swap), (12.0, 4.0));
     }
 

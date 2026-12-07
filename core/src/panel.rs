@@ -582,7 +582,8 @@ impl Panel {
         // Couches Vulkan et mesure demandées au dernier lancement : pourquoi
         // MangoHud mesure ou non (GOverlay, lsfg-vk, vkBasalt…).
         if let Ok(text) = fs::read_to_string(crate::paths::last_launch_file()) {
-            let keep = ["MANGOHUD", "VK_", "ENABLE_VKBASALT", "DISABLE_", "LSFG", "LAST1_", "PROTON_USE_WINED3D"];
+            let keep =
+                ["MANGOHUD", "VK_", "ENABLE_VKBASALT", "DISABLE_", "LSFG", "LAST1_", "PROTON_USE_WINED3D", "NVPRESENT"];
             let vars: Vec<String> = text
                 .lines()
                 .filter(|l| keep.iter().any(|k| l.starts_with(k)) && !l.starts_with("LAST1_FG_LOG_FILE"))

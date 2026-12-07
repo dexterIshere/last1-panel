@@ -71,8 +71,8 @@
   /** Génération d'images de Last1 Panel (testeurs) : désactivée sauf si le testeur l'active. */
   const frameGen = $derived(info?.frameGen ?? null);
   const fgWanted = $derived((selected === null ? profile.frameGeneration : (profile.frameGeneration ?? info?.settings.global.frameGeneration ?? null)) === true);
-  /** Smooth Motion génère déjà les images : jamais deux générateurs. */
-  const smoothOn = $derived(nvidia && (selected === null ? profile.smoothMotion : (profile.smoothMotion ?? info?.settings.global.smoothMotion ?? null)) === true);
+  /** Smooth Motion possible sur ce PC et voulu : Last1 Panel le prend là où il agit, sinon sa propre génération. */
+  const smoothOn = $derived(nvidia && (info?.smoothMotion ?? false) && (selected === null ? profile.smoothMotion : (profile.smoothMotion ?? info?.settings.global.smoothMotion ?? null)) === true);
   /** Dernière partie avec elle : ce jeu, ou la plus récente de tous. */
   const fgLast = $derived.by((): FrameGenGame | null => {
     const games = frameGen?.lastGames ?? [];
@@ -355,13 +355,15 @@
             <span class="field__hint">{t("Version du DLSS en jeu (Proton CachyOS).", "DLSS version in game (Proton CachyOS).")}</span>
           </label>
 
-          <label class="field">
-            <span class="field__label">Smooth Motion</span>
-            <select value={boolValue(profile.smoothMotion)} onchange={(e) => edit("smoothMotion", fromBool(e.currentTarget.value))}>
-              {@render boolOptions(t("Activé", "On"), t("Désactivé", "Off"))}
-            </select>
-            <span class="field__hint">{t("Images générées par le pilote (RTX 40 et plus récentes).", "Driver frame generation (RTX 40 and newer).")}</span>
-          </label>
+          {#if info?.smoothMotion}
+            <label class="field">
+              <span class="field__label">Smooth Motion</span>
+              <select value={boolValue(profile.smoothMotion)} onchange={(e) => edit("smoothMotion", fromBool(e.currentTarget.value))}>
+                {@render boolOptions(t("Activé", "On"), t("Désactivé", "Off"))}
+              </select>
+              <span class="field__hint">{t("Images générées par le pilote, dans les jeux où il agit (Vulkan, DirectX, 64 bits). Le relevé de chaque partie dit s'il a agi.", "Driver frame generation, in games where it works (Vulkan, DirectX, 64-bit). Each session's report says whether it worked.")}</span>
+            </label>
+          {/if}
         {/if}
 
         {#if frameGen}
@@ -380,7 +382,8 @@
               {:else if fgWanted && frameGen.lsfg}
                 <strong class="risk">{t("Lossless Scaling (lsfg-vk) est installé : il ajoute déjà des images, celle de Last1 Panel ne s'applique pas.", "Lossless Scaling (lsfg-vk) is installed: it already adds frames, Last1 Panel's does not apply.")}</strong>
               {:else if fgWanted && smoothOn}
-                <strong class="risk">{t("Smooth Motion est activé : il ajoute déjà des images, celle de Last1 Panel ne s'applique pas.", "Smooth Motion is on: it already adds frames, Last1 Panel's does not apply.")}</strong>
+                {t("Smooth Motion passe d'abord là où il agit ; celle de Last1 Panel prend le relais dans les autres jeux.", "Smooth Motion comes first where it works; Last1 Panel's takes over in other games.")}
+                <strong class="risk">{t("Jeux en ligne : ajout au jeu parfois interdit, à vos risques.", "Online games: additions to the game are sometimes forbidden, at your own risk.")}</strong>
               {:else if fgWanted}
                 {t("Images ajoutées entre celles du jeu pour plus de fluidité, par Last1 Panel.", "Frames added between the game's for smoother motion, by Last1 Panel.")}
                 <strong class="risk">{t("Jeux en ligne : ajout au jeu parfois interdit, à vos risques.", "Online games: additions to the game are sometimes forbidden, at your own risk.")}</strong>

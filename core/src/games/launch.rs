@@ -44,6 +44,9 @@ pub struct Context {
     pub logs: Option<String>,
     /// Un écran est en HDR (le HDR « Automatique » des jeux le suit).
     pub hdr_screen: bool,
+    /// Smooth Motion décidé pour ce lancement (games/smooth_motion.rs) :
+    /// carte, pilote, couche et jeu vérifiés.
+    pub smooth_motion: bool,
 }
 
 impl Context {
@@ -167,6 +170,12 @@ pub fn plan(profile: &GameProfile, context: &Context) -> Plan {
     // Images par seconde : limiteur de DXVK (D3D9 à 11, et D3D12 par sa DXGI)
     // et de VKD3D-Proton pour Proton ; MangoHud pour un jeu natif.
     if let Some(fps) = profile.fps_limit.filter(|fps| *fps > 0) {
+        // Smooth Motion double les images après le limiteur de DXVK : le jeu
+        // tenu à la moitié, l'écran reçoit la limite voulue (réponse de
+        // NVIDIA, forum « Smooth motion with 40 series has really bad input
+        // lag »). Sans cela, les images ajoutées dépassent l'écran et sont
+        // jetées : aucune différence.
+        let fps = if context.smooth_motion && context.nvidia && context.proton { (fps / 2).max(1) } else { fps };
         if context.proton {
             plan.dxvk.push(format!("dxgi.maxFrameRate = {fps}"));
             plan.dxvk.push(format!("d3d9.maxFrameRate = {fps}"));
@@ -245,8 +254,14 @@ pub fn plan(profile: &GameProfile, context: &Context) -> Plan {
         if profile.dlss_indicator == Some(true) {
             plan.set("PROTON_DLSS_INDICATOR", "1");
         }
-        if profile.smooth_motion == Some(true) {
-            plan.set("NVPRESENT_ENABLE_SMOOTH_MOTION", "1");
+        // Smooth Motion : décidé par le lanceur, seulement là où il agit
+        // (games/smooth_motion.rs). Sa couche présente depuis une file de
+        // calcul asynchrone qui gêne les surcouches (README du pilote :
+        // MangoHud, que nous chaînons pour la mesure, et l'overlay Steam) :
+        // présentation par la file graphique.
+        if context.smooth_motion {
+            plan.set(super::smooth_motion::ENABLE, "1");
+            plan.set(super::smooth_motion::QUEUE_FAMILY, "1");
         }
     }
 
@@ -470,7 +485,8 @@ mod tests {
         assert_eq!(get(&vars, "PROTON_USE_XALIA").as_deref(), Some("0"));
         assert_eq!(get(&vars, "__GL_SYNC_TO_VBLANK").as_deref(), Some("0"));
         assert_eq!(get(&vars, "__GL_LOG_MAX_ANISO").as_deref(), Some("4"));
-        assert_eq!(get(&vars, "NVPRESENT_ENABLE_SMOOTH_MOTION").as_deref(), Some("1"));
+        // Smooth Motion voulu mais pas décidé par le lanceur : rien.
+        assert!(get(&vars, "NVPRESENT_ENABLE_SMOOTH_MOTION").is_none());
         // Proton : limiteur de DXVK, pas MangoHud.
         assert_eq!(
             plan.wrappers[..7],
@@ -478,6 +494,25 @@ mod tests {
         );
         assert_eq!(plan.wrappers[7..], ["dlss-swapper"]);
         assert!(get(&vars, "MANGOHUD_CONFIG").is_none());
+    }
+
+    #[test]
+    fn smooth_motion_decided_halves_the_game_and_presents_from_the_graphics_queue() {
+        let profile = GameProfile { fps_limit: Some(141), smooth_motion: Some(true), ..Default::default() };
+        let context = Context { smooth_motion: true, ..ctx(true, true, &["mangohud"]) };
+        let vars = env(&plan(&profile, &context));
+        assert_eq!(get(&vars, "NVPRESENT_ENABLE_SMOOTH_MOTION").as_deref(), Some("1"));
+        assert_eq!(get(&vars, "NVPRESENT_QUEUE_FAMILY").as_deref(), Some("1"));
+        // Le jeu à la moitié, avant la génération : 141 images à l'écran.
+        assert!(get(&vars, "DXVK_CONFIG").unwrap().starts_with("dxgi.maxFrameRate = 70; d3d9.maxFrameRate = 70"));
+        assert_eq!(get(&vars, "VKD3D_FRAME_RATE").as_deref(), Some("70"));
+        // Variable du joueur : la sienne gagne.
+        let player =
+            plan(&profile, &context).environment(|n| (n == "NVPRESENT_ENABLE_SMOOTH_MOTION").then(|| "0".into()));
+        assert!(get(&player, "NVPRESENT_ENABLE_SMOOTH_MOTION").is_none());
+        // Jamais sur une carte AMD.
+        let amd = Context { smooth_motion: true, ..ctx(true, false, &[]) };
+        assert!(get(&env(&plan(&profile, &amd)), "NVPRESENT_ENABLE_SMOOTH_MOTION").is_none());
     }
 
     #[test]

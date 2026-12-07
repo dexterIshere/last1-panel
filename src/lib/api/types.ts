@@ -346,6 +346,8 @@ export interface GamesInfo {
   colorLayer: boolean;
   /** Génération d'images de Last1 Panel : PC testeur seulement. */
   frameGen: FrameGenInfo | null;
+  /** Smooth Motion possible sur ce PC (RTX 40 ou plus récente, pilote, couche du pilote). */
+  smoothMotion: boolean;
 }
 
 /** Génération d'images en essai chez les testeurs. */

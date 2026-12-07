@@ -509,6 +509,9 @@ pub struct GamesInfo {
     color_layer: bool,
     /// Génération d'images de Last1 Panel : PC testeur seulement.
     frame_gen: Option<FrameGenInfo>,
+    /// Smooth Motion possible sur ce PC (carte RTX 40 ou plus récente,
+    /// pilote et couche du pilote) : sinon, pas proposé.
+    smooth_motion: bool,
 }
 
 /// Génération d'images en essai : couche installée, dernière partie de chaque jeu.
@@ -531,6 +534,14 @@ fn frame_gen_info() -> Option<FrameGenInfo> {
     })
 }
 
+fn smooth_motion_possible() -> bool {
+    use last1_panel_core::games::smooth_motion;
+    let gpus = last1_panel_core::system::gpu::detect(&last1_panel_core::system::gpu::SysPaths::default());
+    let dirs = smooth_motion::implicit_layer_dirs(&last1_panel_core::paths::data_home());
+    let layer = smooth_motion::layer_library(&dirs, smooth_motion::LAYER).is_some();
+    smooth_motion::pc_supports(last1_panel_core::system::gpu::games_gpu(&gpus), layer).is_ok()
+}
+
 #[tauri::command]
 pub async fn games() -> Result<GamesInfo> {
     blocking(|| {
@@ -545,6 +556,7 @@ pub async fn games() -> Result<GamesInfo> {
             color_profiles: settings.color_profiles,
             color_layer: last1_panel_core::paths::color_layer_installed(),
             frame_gen: frame_gen_info(),
+            smooth_motion: smooth_motion_possible(),
         })
     })
     .await

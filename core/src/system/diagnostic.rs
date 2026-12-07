@@ -1925,6 +1925,10 @@ fn session_details(s: &GameSession) -> Vec<String> {
             &format!("CPU used by {}", c.cpu_users.join(", ")),
         ));
     }
+    // Génération d'images : a-t-elle vraiment agi dans le jeu ?
+    if let Some((fr, en)) = crate::games::smooth_motion::summary(c) {
+        details.push(t(&fr, &en));
+    }
     if c.steam_shaders {
         details.push(t("Steam compilait des shaders", "Steam was compiling shaders"));
     }

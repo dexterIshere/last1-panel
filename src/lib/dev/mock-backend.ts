@@ -387,6 +387,8 @@ export function installMockBackend(): void {
             ],
           }
         : null,
+      // ?smooth=non : carte ou pilote sans Smooth Motion.
+      smoothMotion: params.get("smooth") !== "non",
     }),
     color_profiles: () => ({ profiles: structuredClone(colorProfiles), tray }),
     save_color_profile: async (args) => {
