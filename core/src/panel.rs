@@ -590,6 +590,52 @@ impl Panel {
         // génération d'images au-dessus de MangoHud, un MangoHud qui ne
         // journalise plus…), et règlent les nôtres d'après les leurs.
         report.facts.extend(framegen::player_tools(&crate::paths::user_config_dir()));
+        // Le dernier jeu lancé : ce que le joueur y a posé lui-même (options
+        // de lancement, OptiScaler et autres fichiers de génération d'images,
+        // réglages d'image du jeu). Un joueur qui double ses images tout
+        // seul : son rapport dit comment.
+        if let Some(root) = steam.as_deref() {
+            let launched = fs::read_to_string(crate::paths::last_launch_file()).ok().and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("SteamAppId="))
+                    .and_then(|id| id.trim().parse::<u32>().ok())
+            });
+            let played = steam::recently_played(root);
+            if let Some(game) =
+                launched.and_then(|id| played.iter().find(|game| game.app_id == id)).or_else(|| played.first())
+            {
+                let home = crate::paths::home_dir().display().to_string();
+                report.facts.extend(crate::games::player_setup::facts(root, game, &home));
+            }
+        }
+        // Écrans allumés : taille, fréquence, fréquence variable (une limite
+        // d'images se lit par rapport à la fréquence de l'écran).
+        if let Ok(outputs) = self.outputs() {
+            let screens: Vec<String> = outputs
+                .iter()
+                .filter(|output| output.enabled)
+                .filter_map(|output| {
+                    let mode = output.current_mode.as_ref()?;
+                    let vrr = match output.vrr {
+                        Some(crate::display::model::Vrr::Never) => {
+                            t(", fréquence variable coupée", ", variable refresh off")
+                        }
+                        Some(_) => t(", fréquence variable", ", variable refresh"),
+                        None => String::new(),
+                    };
+                    Some(format!(
+                        "{} {}x{} à {} Hz{vrr}",
+                        output.name,
+                        mode.width,
+                        mode.height,
+                        (f64::from(mode.refresh_mhz) / 1000.0).round()
+                    ))
+                })
+                .collect();
+            if !screens.is_empty() {
+                report.facts.push((t("Écrans", "Screens"), screens.join(" ; ")));
+            }
+        }
         // Couches Vulkan et mesure demandées au dernier lancement : pourquoi
         // MangoHud mesure ou non (GOverlay, lsfg-vk, vkBasalt…).
         if let Ok(text) = fs::read_to_string(crate::paths::last_launch_file()) {

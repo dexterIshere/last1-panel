@@ -34,7 +34,11 @@ pub fn installed(data_home: &Path) -> bool {
 pub fn lsfg_installed(data_home: &Path) -> bool {
     let has_lsfg = |dir: &Path| {
         fs::read_dir(dir).ok().is_some_and(|entries| {
-            entries.flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().contains("lsfg"))
+            entries.flatten().any(|e| {
+                // Manifeste de lsfg-vk : « VkLayer_LS_frame_generation.json ».
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                name.contains("lsfg") || name.contains("ls_frame_generation")
+            })
         })
     };
     ["/usr/share/vulkan/implicit_layer.d", "/etc/vulkan/implicit_layer.d"].iter().any(|d| has_lsfg(Path::new(d)))
@@ -325,12 +329,14 @@ pub fn player_tools(config_home: &Path) -> Vec<(String, String)> {
         .iter()
         .filter_map(|(name, rel)| {
             let text = fs::read_to_string(config_home.join(rel)).ok()?;
-            let lines: Vec<String> = text
+            let mut lines: Vec<String> = text
                 .lines()
                 .map(|l| l.split('#').next().unwrap_or_default().trim())
                 .filter(|l| !l.is_empty())
                 .map(|l| l.replace(&home, "~").split_whitespace().collect::<Vec<_>>().join(" "))
                 .collect();
+            // Ce qui change les images d'abord : la suite est coupée.
+            lines.sort_by_key(|l| !["fps_limit", "vsync", "gl_vsync"].iter().any(|key| l.starts_with(key)));
             if lines.is_empty() {
                 return None;
             }
@@ -486,6 +492,17 @@ mod tests {
     }
 
     #[test]
+    fn lsfg_vk_is_found_by_its_layer_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let layers = dir.path().join("vulkan/implicit_layer.d");
+        fs::create_dir_all(&layers).unwrap();
+        fs::write(layers.join("MangoHud.x86_64.json"), "{}").unwrap();
+        assert!(!lsfg_installed(dir.path()));
+        fs::write(layers.join("VkLayer_LS_frame_generation.json"), "{}").unwrap();
+        assert!(lsfg_installed(dir.path()));
+    }
+
+    #[test]
     fn players_own_tool_settings_are_summed_up() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("lsfg-vk")).unwrap();
@@ -501,5 +518,10 @@ mod tests {
             tools[0].1,
             "version = 2 ; [[profile]] ; active_in = \"PioneerGame.exe\" ; multiplier = 2 ; flow_scale = 0.8"
         );
+        // MangoHud : la limite d'images avant le reste, que la coupe garde.
+        fs::create_dir_all(dir.path().join("MangoHud")).unwrap();
+        fs::write(dir.path().join("MangoHud/MangoHud.conf"), "legacy_layout=0\nfont_size=24\nfps_limit=185\n").unwrap();
+        let tools = player_tools(dir.path());
+        assert_eq!(tools[1].1, "fps_limit=185 ; legacy_layout=0 ; font_size=24");
     }
 }

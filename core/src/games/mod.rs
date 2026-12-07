@@ -3,6 +3,7 @@
 
 pub mod framegen;
 pub mod launch;
+pub mod player_setup;
 pub mod profile;
 pub mod shader_runs;
 pub mod shaders;
