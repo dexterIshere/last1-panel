@@ -934,6 +934,15 @@ fn watch_game() {
         &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
         std::path::Path::new("/sys/fs/cgroup"),
     );
+    // Ces applications passent aussi après le jeu dans le partage du
+    // processeur (system/background_cpu.rs) ; remises si le service s'était
+    // arrêté pendant une partie.
+    use last1_panel_core::system::background_cpu;
+    let cpu_state = last1_panel_core::paths::background_cpu_file();
+    background_cpu::restore(&cpu_state);
+    // Journal de la partie en cours : une autre partie enchaînée sans pause
+    // (Steam jamais vu sans jeu) repart de zéro.
+    let mut game_log: Option<std::path::PathBuf> = None;
     let mut compressed_at: Option<std::time::Instant> = None;
     let mut compressed: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
     let mut memory_peak: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
@@ -949,6 +958,10 @@ fn watch_game() {
             (procs, procs_at) = (cpu_users::snapshot(proc_dir), std::time::Instant::now());
             playing = false;
             razer_error = None;
+            game_log = None;
+            if cpu_state.exists() {
+                background_cpu::restore(&cpu_state);
+            }
             if lifted {
                 power_limit::restore(&power_state);
                 razer_restore(&laptop);
@@ -986,7 +999,15 @@ fn watch_game() {
             razer_restore(&laptop);
             lifted = false;
         }
-        if !playing {
+        // Une autre partie enchaînée (ARC Raiders fermé, Age of Empires IV
+        // lancé dans les 20 s) : ses relevés ne reprennent pas ceux de la
+        // précédente (« GameThread 640 % » d'ARC Raiders dans ceux d'AoE IV).
+        let log_now = game_context::current_log(&logs);
+        let next_game = matches!((&game_log, &log_now), (Some(was), Some(now)) if was != now);
+        if log_now.is_some() {
+            game_log = log_now;
+        }
+        if !playing || next_game {
             playing = true;
             cpu_peak.clear();
             steam_shaders = false;
@@ -1075,6 +1096,14 @@ fn watch_game() {
                 for (app, bytes) in background_memory::compress(&background_memory::groups(root, proc_dir)) {
                     *compressed.entry(app).or_default() += bytes;
                 }
+            }
+            // Le jeu passe avant Discord, le navigateur… dans le partage du
+            // processeur.
+            if let Some(root) = &user_cgroup
+                && let Some(game) = background_cpu::game_group(proc_dir, std::path::Path::new("/sys/fs/cgroup"))
+            {
+                let apps = background_memory::groups(root, proc_dir);
+                background_cpu::yield_to_game(root, &game, &apps, &cpu_state);
             }
             let minute = game_context::minute_in(&log).unwrap_or(started.elapsed().as_secs_f64() / 60.0);
             if let Some(pages) = game_context::swap_ins(&std::fs::read_to_string("/proc/vmstat").unwrap_or_default()) {

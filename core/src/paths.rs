@@ -44,6 +44,11 @@ pub fn power_limit_file() -> PathBuf {
     cache_dir().join("power-limit.txt")
 }
 
+/// Poids des applications d'à côté d'avant la partie (system/background_cpu.rs).
+pub fn background_cpu_file() -> PathBuf {
+    cache_dir().join("background-cpu.txt")
+}
+
 /// Mode du contrôleur Razer d'avant la partie (system/razer.rs).
 pub fn razer_mode_file() -> PathBuf {
     cache_dir().join("razer-mode.txt")
