@@ -537,6 +537,17 @@ impl Panel {
                 crate::system::packages::upgradable(self.exec.as_ref(), &crate::paths::cache_dir().join("updates.txt"));
             if crate::system::update_check::applies_to(&check, &updates) {
                 match &check.verdict {
+                    crate::system::update_check::Verdict::Blocked { reasons }
+                        if reasons.iter().all(|r| r.starts_with("essai impossible")) =>
+                    {
+                        // L'essai n'a pas pu se faire : rien ne dit que le
+                        // bureau casserait. Retenue par prudence, dite comme telle.
+                        update.fix = None;
+                        update.detail.push_str(&t(
+                            &format!(" Last1 Panel n'a pas encore pu l'essayer sur ce PC ({}) ; il la proposera dès que l'essai passe.", reasons.join(" ; ")),
+                            &format!(" Last1 Panel could not try it on this PC yet ({}); it will offer it as soon as the trial passes.", reasons.join("; ")),
+                        ));
+                    }
                     crate::system::update_check::Verdict::Blocked { reasons } => {
                         update.fix = None;
                         update.detail.push_str(&t(

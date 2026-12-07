@@ -113,20 +113,28 @@ impl Sandbox {
         self.dir.join("root")
     }
 
-    /// Adresses des paquets (et de ceux qu'ils tirent) d'après les listes de
-    /// `dbpath` (celles de checkupdates), sans rien installer.
-    pub fn urls(exec: &dyn Exec, dbpath: &Path, names: &[&str]) -> Vec<String> {
-        let mut args: Vec<String> = vec![
-            "-Sp".into(),
+    /// Adresses des paquets `names` dans la mise à jour COMPLÈTE du système
+    /// d'après les listes de `dbpath` (celles de checkupdates), sans rien
+    /// installer. Toute la mise à jour, pas ces paquets seuls : sur Arch une
+    /// mise à jour partielle est refusée dès qu'une bibliothèque nouvelle casse
+    /// un paquet installé (pilote, noyau…), et `pacman -Sp hyprland` échouait
+    /// alors sans rien rendre. Rend l'erreur de pacman si rien ne sort.
+    pub fn urls(exec: &dyn Exec, dbpath: &Path, names: &[&str]) -> Result<Vec<String>, String> {
+        let args: Vec<String> = vec![
+            "-Sup".into(),
+            "--noconfirm".into(),
             "--dbpath".into(),
             dbpath.to_string_lossy().into_owned(),
             "--print-format".into(),
-            "%l".into(),
+            "%n %l".into(),
         ];
-        args.extend(names.iter().map(|n| n.to_string()));
-        exec.run("pacman", &args)
-            .map(|o| o.stdout.lines().map(str::trim).filter(|l| l.contains("://")).map(str::to_string).collect())
-            .unwrap_or_default()
+        let output = exec.run("pacman", &args).map_err(|e| e.to_string())?;
+        let urls = parse_urls(&output.stdout, names);
+        if urls.is_empty() {
+            let detail: Vec<&str> = output.stderr.lines().map(str::trim).filter(|l| !l.is_empty()).take(5).collect();
+            return Err(if detail.is_empty() { format!("code {}", output.status) } else { detail.join(" / ") });
+        }
+        Ok(urls)
     }
 
     /// Télécharge, vérifie la signature (clés de pacman) et dépaquette.
@@ -197,6 +205,17 @@ impl Sandbox {
             .map_err(|e| e.to_string())?;
         verify_result(output.status, &output.stdout)
     }
+}
+
+/// Lignes « nom adresse » de `pacman -Sup --print-format '%n %l'` : les
+/// adresses des paquets de `names`.
+pub fn parse_urls(stdout: &str, names: &[&str]) -> Vec<String> {
+    stdout
+        .lines()
+        .filter_map(|line| line.trim().split_once(' '))
+        .filter(|(name, url)| names.contains(name) && url.contains("://"))
+        .map(|(_, url)| url.trim().to_string())
+        .collect()
 }
 
 /// Sortie de `Hyprland --verify-config` : « config ok » et code 0, sinon les
@@ -325,10 +344,10 @@ pub fn run(exec: &dyn Exec, pending: Vec<Pending>, home: &Path, work: &Path, dbp
     }
     let _ = fs::remove_dir_all(work);
     let sandbox = Sandbox { dir: work.to_path_buf() };
-    let urls = Sandbox::urls(exec, dbpath, &desktop);
-    if urls.is_empty() {
-        return blocked(vec!["adresses des paquets introuvables (pacman -Sp)".into()], pending, hyprland);
-    }
+    let urls = match Sandbox::urls(exec, dbpath, &desktop) {
+        Ok(urls) => urls,
+        Err(error) => return blocked(vec![format!("essai impossible, pacman : {error}")], pending, hyprland),
+    };
     if let Err(error) = sandbox.fetch(exec, &urls) {
         return blocked(vec![format!("essai impossible : {error}")], pending, hyprland);
     }
@@ -467,5 +486,15 @@ mod tests {
         };
         let json = serde_json::to_string(&check).unwrap();
         assert!(json.contains("\"verdict\":\"blocked\""), "{json}");
+    }
+
+    #[test]
+    fn urls_from_full_upgrade() {
+        let out = "linux-headers https://m/linux-headers-7.4-1.pkg.tar.zst\nhyprland https://m/hyprland-0.57.1-1.pkg.tar.zst\nwaybar file:///var/cache/pacman/pkg/waybar-0.15.0-4.pkg.tar.zst\n:: warning\n";
+        assert_eq!(
+            parse_urls(out, &["hyprland", "waybar"]),
+            ["https://m/hyprland-0.57.1-1.pkg.tar.zst", "file:///var/cache/pacman/pkg/waybar-0.15.0-4.pkg.tar.zst"]
+        );
+        assert!(parse_urls("", &["hyprland"]).is_empty());
     }
 }
