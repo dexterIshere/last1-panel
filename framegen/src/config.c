@@ -77,6 +77,11 @@ static void init(void)
      * most, with 5 all of them, and 3 + 5 stays within the 8 some engines accept. The companion's
      * image is acquired a frame ahead (swapchain.c, spare_*), so no wait is needed in the present
      * hook: the timeout only bounds the wait for a spare's release, and 0 means never stall. */
+    /* Last1 Panel : x3 et x4 posent deux ou trois images générées par image réelle, chacune dans
+     * une image de la swapchain acquise d'avance. Chaque swapchain ajoute une image par image
+     * générée de plus, tant qu'il reste de la place (swapchain_create.c) ; sinon elle reste en x2. */
+    long multiplier = 2;
+    ok = read_bounded("LAST1_FG_MULTIPLIER", 2, 4, &multiplier) && ok;
     long extra_images = gamescope != 0 ? 5 : 2;
     long acquire_timeout_us = 0;
     long interpolate = 1;
@@ -106,6 +111,7 @@ static void init(void)
     long governor = 1;
     /* Last1 Panel : sous 40 images réelles par seconde, le retard ajouté ne vaut pas le doublement. */
     long min_fps = 40;
+    long refresh_hz = 0;
     /* Sum of absolute 8-bit luma differences over a block's 64 pixels between the two frames at
      * rest; 128 is two levels per pixel on average, what temporal anti-aliasing leaves on a
      * still image. Under it the block is stored as static and its search is skipped. */
@@ -151,6 +157,7 @@ static void init(void)
     ok = read_choice("LAST1_FG_PRESENT_MODE", present_modes, 2, &present_mode) && ok;
     ok = read_bounded("LAST1_FG_GOVERNOR", 0, 1, &governor) && ok;
     ok = read_bounded("LAST1_FG_MIN_FPS", 0, 240, &min_fps) && ok;
+    ok = read_bounded("LAST1_FG_REFRESH_HZ", 0, 1000, &refresh_hz) && ok;
     ok = read_bounded("LAST1_FG_STATIC_BLOCK_SAD", 0, 16320, &static_block_sad) && ok;
     ok = read_bounded("LAST1_FG_DIRECT_OUTPUT", 0, 1, &direct_output) && ok;
     ok = read_bounded("LAST1_FG_HUD_DETECT", 0, 1, &hud_detect) && ok;
@@ -159,6 +166,7 @@ static void init(void)
 
     g_config.log_level = (int)log_level;
     g_config.extra_images = (uint32_t)extra_images;
+    g_config.multiplier = (uint32_t)multiplier;
     g_config.acquire_timeout_ns = (uint64_t)acquire_timeout_us * 1000u;
     g_config.interpolate = interpolate != 0;
     g_config.search_mode = (enum afmf_search_mode)search_mode;
@@ -175,6 +183,7 @@ static void init(void)
     g_config.present_mode = (enum afmf_present_mode)present_mode;
     g_config.governor = governor != 0;
     g_config.min_fps = (uint32_t)min_fps;
+    g_config.refresh_hz = (uint32_t)refresh_hz;
     g_config.static_block_sad = (uint32_t)static_block_sad;
     g_config.direct_output = direct_output != 0;
     g_config.hud_detect = hud_detect != 0;

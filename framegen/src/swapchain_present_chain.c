@@ -101,6 +101,8 @@ VkResult afmf_swapchain_acquire(struct afmf_device *dev, const VkAcquireNextImag
 
     VkAcquireNextImageInfoKHR sliced = *info;
     uint64_t left = info->timeout;
+    struct timespec t0;
+    (void)clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) {
         bool ours = sc != NULL && sc->gen_enabled;
         sliced.timeout = ours && left > AFMF_ACQUIRE_SLICE_NS ? AFMF_ACQUIRE_SLICE_NS : left;
@@ -111,12 +113,20 @@ VkResult afmf_swapchain_acquire(struct afmf_device *dev, const VkAcquireNextImag
                                                         sliced.semaphore, sliced.fence, index);
         if (ours)
             wsi_give(sc);
-        if (!ours || (res != VK_TIMEOUT && res != VK_NOT_READY))
-            return res;
-        if (left != UINT64_MAX)
+        bool done = !ours || (res != VK_TIMEOUT && res != VK_NOT_READY);
+        if (!done && left != UINT64_MAX)
             left -= sliced.timeout;
-        if (left == 0)
+        if (done || left == 0) {
+            if (ours) {
+                /* What the game waited for an image: the multiplier's choice counts it out. */
+                struct timespec t1;
+                (void)clock_gettime(CLOCK_MONOTONIC, &t1);
+                pthread_mutex_lock(&sc->job_lock);
+                sc->blocked_ms += elapsed_ms(&t0, &t1);
+                pthread_mutex_unlock(&sc->job_lock);
+            }
             return res;
+        }
     }
 }
 

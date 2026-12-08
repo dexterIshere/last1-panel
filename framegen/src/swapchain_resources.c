@@ -85,9 +85,13 @@ VkResult afmf_sc_gen_init(struct afmf_device *dev, struct afmf_swapchain *sc)
         if (res != VK_SUCCESS)
             return res;
     }
-    res = dev->fns.create_fence(dev->handle, &fence, NULL, &sc->spare_fence);
-    if (res != VK_SUCCESS)
-        return res;
+    if (sc->companions < 1u || sc->companions > AFMF_MAX_COMPANIONS)
+        sc->companions = 1u;
+    for (uint32_t k = 0; k < sc->companions; k++) {
+        res = dev->fns.create_fence(dev->handle, &fence, NULL, &sc->spare_fence[k]);
+        if (res != VK_SUCCESS)
+            return res;
+    }
     if (afmf_config_get()->interpolate)
         sc->fg = afmf_framegen_create(dev, sc->format, sc->extent, sc->image_count, sc->images,
                                       sc->image_count, sc->storage_usage, sc->sampled_usage);
@@ -162,15 +166,17 @@ void afmf_sc_gen_teardown(struct afmf_device *dev, struct afmf_swapchain *sc)
                 f->destroy_fence(dev->handle, slot->fence, NULL);
         }
     }
-    if (sc->spare_fence != VK_NULL_HANDLE) {
+    for (uint32_t k = 0; k < AFMF_MAX_COMPANIONS; k++) {
+        if (sc->spare_fence[k] == VK_NULL_HANDLE)
+            continue;
         /* A spare never presented still has its release pending; bounded, a compositor that never
          * answers must not hang the application's teardown. */
-        if (sc->spare_valid &&
-            f->wait_for_fences(dev->handle, 1, &sc->spare_fence, VK_TRUE, 1000000000ull) != VK_SUCCESS)
+        if (sc->spare_valid[k] &&
+            f->wait_for_fences(dev->handle, 1, &sc->spare_fence[k], VK_TRUE, 1000000000ull) != VK_SUCCESS)
             AFMF_WARN("swapchain %p: spare image never released", (void *)sc->handle);
-        f->destroy_fence(dev->handle, sc->spare_fence, NULL);
-        sc->spare_fence = VK_NULL_HANDLE;
-        sc->spare_valid = false;
+        f->destroy_fence(dev->handle, sc->spare_fence[k], NULL);
+        sc->spare_fence[k] = VK_NULL_HANDLE;
+        sc->spare_valid[k] = false;
     }
     if (sc->pool != VK_NULL_HANDLE)
         f->destroy_command_pool(dev->handle, sc->pool, NULL); /* frees the command buffers */

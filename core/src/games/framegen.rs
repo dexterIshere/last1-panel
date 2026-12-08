@@ -119,6 +119,7 @@ pub fn launch_environment(
     decision: Result<(), Off>,
     log: Option<&Path>,
     gamescope: bool,
+    refresh_hz: Option<u32>,
 ) {
     if decision == Err(Off::NotTester) {
         return;
@@ -127,7 +128,7 @@ pub fn launch_environment(
     match decision {
         Ok(()) => {
             if let Some(log) = log {
-                env.extend(environment(&existing, log, gamescope));
+                env.extend(environment(&existing, log, gamescope, refresh_hz));
             }
         }
         Err(Off::Disabled | Off::SmoothMotion | Off::Lsfg) => {
@@ -143,24 +144,47 @@ pub fn launch_environment(
     }
 }
 
+/// Fréquence de l'écran du jeu, pour la couche : l'écran principal, sinon le
+/// moins rapide des écrans allumés (jamais plus d'images que l'écran n'en
+/// montre). `None` : inconnue, la couche reste à deux images par image du jeu.
+pub fn screen_refresh_hz(outputs: &[crate::display::model::Output]) -> Option<u32> {
+    let hz = |o: &crate::display::model::Output| {
+        o.current_mode.as_ref().map(|m| m.refresh_hz().round() as u32).filter(|hz| *hz > 0)
+    };
+    let on: Vec<_> = outputs.iter().filter(|o| o.enabled).collect();
+    let mut primary = on.iter().filter(|o| o.primary);
+    match (primary.next(), primary.next()) {
+        (Some(only), None) => hz(only),
+        _ => on.iter().map(|o| hz(o)).collect::<Option<Vec<u32>>>()?.into_iter().min(),
+    }
+}
+
 /// Variables qui allument la couche pour ce jeu, journal dans `log_file`.
 /// Celles de la couche sont toujours les nôtres (jamais héritées).
+/// `refresh_hz` connue : jusqu'à trois images par image du jeu, la couche
+/// passe de deux à trois quand l'écran a la place de les montrer.
 pub fn environment(
     existing: impl Fn(&str) -> Option<String>,
     log_file: &Path,
     gamescope: bool,
+    refresh_hz: Option<u32>,
 ) -> Vec<(String, String)> {
     let enable = match existing(LOADER_ENABLE).filter(|v| !v.trim().is_empty()) {
         Some(list) if list.split(',').any(|layer| layer.trim() == paths::FRAMEGEN_LAYER_NAME) => list,
         Some(list) => format!("{list},{}", paths::FRAMEGEN_LAYER_NAME),
         None => paths::FRAMEGEN_LAYER_NAME.to_string(),
     };
-    vec![
+    let mut vars = vec![
         (LOADER_ENABLE.into(), enable),
         ("LAST1_FG_LOG".into(), "2".into()),
         ("LAST1_FG_LOG_FILE".into(), log_file.display().to_string()),
         ("LAST1_FG_GAMESCOPE".into(), if gamescope { "1" } else { "0" }.into()),
-    ]
+    ];
+    if let Some(hz) = refresh_hz {
+        vars.push(("LAST1_FG_MULTIPLIER".into(), "3".into()));
+        vars.push(("LAST1_FG_REFRESH_HZ".into(), hz.to_string()));
+    }
+    vars
 }
 
 /// Journal de la partie qui commence : `<jeu>-<heure>.log`, les plus vieux
@@ -356,13 +380,14 @@ mod tests {
     #[test]
     fn layer_enabled_once_after_the_users_layers() {
         let log = Path::new("/home/a/.local/share/last1-panel/framegen/1-g.log");
-        let none = environment(|_| None, log, false);
+        let none = environment(|_| None, log, false, None);
         assert_eq!(none[0], (LOADER_ENABLE.to_string(), "VK_LAYER_LAST1_framegen".to_string()));
         assert_eq!(none[3].1, "0");
-        let mine = environment(|n| (n == LOADER_ENABLE).then(|| "VK_LAYER_foo".to_string()), log, true);
+        let mine = environment(|n| (n == LOADER_ENABLE).then(|| "VK_LAYER_foo".to_string()), log, true, None);
         assert_eq!(mine[0].1, "VK_LAYER_foo,VK_LAYER_LAST1_framegen");
         assert_eq!(mine[3].1, "1");
-        let again = environment(|n| (n == LOADER_ENABLE).then(|| "VK_LAYER_LAST1_framegen".to_string()), log, false);
+        let again =
+            environment(|n| (n == LOADER_ENABLE).then(|| "VK_LAYER_LAST1_framegen".to_string()), log, false, None);
         assert_eq!(again[0].1, "VK_LAYER_LAST1_framegen");
         assert!(under_gamescope(&["/usr/bin/gamescope".into(), "-W".into(), "--".into(), "game".into()]));
         assert!(!under_gamescope(&["/games/proton".into(), "waitforexitandrun".into()]));
@@ -418,7 +443,7 @@ mod tests {
 
         let log = Path::new("/home/a/.local/share/last1-panel/framegen/1-g.log");
         let mut env = vec![("DXVK_HDR".to_string(), "1".to_string())];
-        launch_environment(&mut env, |_| None, Ok(()), Some(log), false);
+        launch_environment(&mut env, |_| None, Ok(()), Some(log), false, None);
         assert_eq!(var(&env, LOADER_ENABLE).as_deref(), Some("VK_LAYER_LAST1_framegen"));
         assert_eq!(var(&env, "LAST1_FG_LOG_FILE").as_deref(), Some(log.to_str().unwrap()));
         assert_eq!(var(&env, "DXVK_HDR").as_deref(), Some("1"));
@@ -426,14 +451,14 @@ mod tests {
         // Désactivée : aucune variable de la couche.
         for decision in [Err(Off::Disabled), Err(Off::SmoothMotion), Err(Off::Lsfg), Err(Off::NotInstalled)] {
             let mut env = vec![("DXVK_HDR".to_string(), "1".to_string())];
-            launch_environment(&mut env, |_| None, decision, Some(log), false);
+            launch_environment(&mut env, |_| None, decision, Some(log), false, None);
             assert_eq!(env, [("DXVK_HDR".to_string(), "1".to_string())], "{decision:?}");
         }
         // VK_LOADER_LAYERS_ENABLE du joueur : ses couches gardées, la nôtre
         // retirée quand elle est désactivée.
         let user = |n: &str| (n == LOADER_ENABLE).then(|| "VK_LAYER_foo,VK_LAYER_LAST1_framegen".to_string());
         let mut env = Vec::new();
-        launch_environment(&mut env, user, Err(Off::Disabled), None, false);
+        launch_environment(&mut env, user, Err(Off::Disabled), None, false, None);
         assert_eq!(env, [(LOADER_ENABLE.to_string(), "VK_LAYER_foo".to_string())]);
         let mut env = Vec::new();
         launch_environment(
@@ -442,16 +467,47 @@ mod tests {
             Err(Off::Disabled),
             None,
             false,
+            None,
         );
         assert!(env.is_empty(), "liste du joueur sans la nôtre : laissée telle quelle");
         // Hors essai : rien ne change, même sa liste.
         let mut env = Vec::new();
-        launch_environment(&mut env, user, Err(Off::NotTester), None, false);
+        launch_environment(&mut env, user, Err(Off::NotTester), None, false, None);
         assert!(env.is_empty());
         // gamescope : la couche le sait.
         let mut env = Vec::new();
-        launch_environment(&mut env, |_| None, Ok(()), Some(log), true);
+        launch_environment(&mut env, |_| None, Ok(()), Some(log), true, None);
         assert_eq!(var(&env, "LAST1_FG_GAMESCOPE").as_deref(), Some("1"));
+        assert_eq!(var(&env, "LAST1_FG_MULTIPLIER"), None, "écran inconnu : deux images, comme avant");
+        // Écran connu : la couche peut passer à trois images, à sa fréquence.
+        let mut env = Vec::new();
+        launch_environment(&mut env, |_| None, Ok(()), Some(log), false, Some(180));
+        assert_eq!(var(&env, "LAST1_FG_MULTIPLIER").as_deref(), Some("3"));
+        assert_eq!(var(&env, "LAST1_FG_REFRESH_HZ").as_deref(), Some("180"));
+    }
+
+    #[test]
+    fn the_games_screen_is_the_main_one_or_the_slowest() {
+        use crate::display::model::{Mode, tests::output};
+        let screen = |name: &str, hz: f64, primary: bool, enabled: bool| {
+            let mut o = output(name, 0, 2560, 1440, 1.0);
+            o.current_mode = Some(Mode::new(2560, 1440, hz));
+            o.primary = primary;
+            o.enabled = enabled;
+            o
+        };
+        assert_eq!(screen_refresh_hz(&[]), None);
+        assert_eq!(screen_refresh_hz(&[screen("DP-1", 179.96, false, true)]), Some(180));
+        // L'écran principal, même s'il est le plus rapide.
+        let two = [screen("eDP-1", 60.0, false, true), screen("DP-1", 240.0, true, true)];
+        assert_eq!(screen_refresh_hz(&two), Some(240));
+        // Aucun principal (Hyprland) : le moins rapide, sans compter l'éteint.
+        let none = [
+            screen("eDP-1", 60.0, false, false),
+            screen("DP-1", 165.0, false, true),
+            screen("DP-2", 144.0, false, true),
+        ];
+        assert_eq!(screen_refresh_hz(&none), Some(144));
     }
 
     #[test]

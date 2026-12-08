@@ -31,6 +31,24 @@ static const char *generation_blocker(const struct afmf_device *dev,
     return NULL;
 }
 
+/* Generated frames per real one on this swapchain: what LAST1_FG_MULTIPLIER asks, less while the
+ * extra image each one needs does not fit (the surface's maximum, and the 8 images some engines
+ * stop at). One always fits here: generation_blocker has checked it. */
+static uint32_t companions_that_fit(const VkSwapchainCreateInfoKHR *info,
+                                    const VkSurfaceCapabilitiesKHR *caps)
+{
+    const struct afmf_config *cfg = afmf_config_get();
+    uint32_t room = 8;
+    if (caps->maxImageCount != 0 && caps->maxImageCount < room)
+        room = caps->maxImageCount;
+    uint32_t companions = cfg->multiplier - 1u;
+    if (companions > AFMF_MAX_COMPANIONS)
+        companions = AFMF_MAX_COMPANIONS;
+    while (companions > 1u && info->minImageCount + cfg->extra_images + (companions - 1u) > room)
+        companions--;
+    return companions < 1u ? 1u : companions;
+}
+
 /* The families the images must be usable from without ownership transfers when the layer works
  * and presents from a queue of its own: the application's plus ours. True when the layer's
  * queue can present to this surface. */
@@ -87,6 +105,7 @@ VkResult afmf_swapchain_create(struct afmf_device *dev, const VkSwapchainCreateI
     uint32_t chain_mode_count = 0;
     bool async = false;
     bool fifo_to_mailbox = false;
+    uint32_t companions = 1;
     bool storage_usage = false;
     bool sampled_usage = false;
     if (blocker == NULL) {
@@ -132,7 +151,8 @@ VkResult afmf_swapchain_create(struct afmf_device *dev, const VkSwapchainCreateI
         patched.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         /* Generated frames are presented from images of the same swapchain; the presentation
          * engine keeps a few queued, so one extra is not enough to find one free at present time. */
-        patched.minImageCount += afmf_config_get()->extra_images;
+        companions = companions_that_fit(info, &caps);
+        patched.minImageCount += afmf_config_get()->extra_images + (companions - 1u);
         async = share_with_layer_queue(dev, info, &patched, families);
     }
 
@@ -172,6 +192,7 @@ VkResult afmf_swapchain_create(struct afmf_device *dev, const VkSwapchainCreateI
     memcpy(sc->allowed_modes, chain_modes, chain_mode_count * sizeof *chain_modes);
     sc->allowed_mode_count = chain_mode_count;
     sc->min_image_count = info->minImageCount;
+    sc->companions = companions;
     sc->async = async;
     sc->deferred_result = VK_SUCCESS;
     pthread_mutex_init(&sc->wsi_lock, NULL);
@@ -205,10 +226,11 @@ VkResult afmf_swapchain_create(struct afmf_device *dev, const VkSwapchainCreateI
     pthread_mutex_unlock(&dev->lock);
 
     AFMF_INFO("swapchain %p created: %ux%u, format %d, present mode %d (app asked %d), %u images "
-              "(app asked %u), generation %s%s",
+              "(app asked %u), generation %s%s, x%u",
               (void *)sc->handle, sc->extent.width, sc->extent.height, (int)sc->format,
               (int)sc->present_mode, (int)info->presentMode, sc->image_count, sc->min_image_count,
-              sc->gen_enabled ? "on" : "off", sc->async ? " (layer queue)" : "");
+              sc->gen_enabled ? "on" : "off", sc->async ? " (layer queue)" : "",
+              sc->gen_enabled ? sc->companions + 1u : 1u);
     return VK_SUCCESS;
 }
 

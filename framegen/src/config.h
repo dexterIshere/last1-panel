@@ -45,6 +45,8 @@ struct afmf_config {
     bool hud_detect;             /* AFMF_HUD_DETECT: a pixel unchanged between the frames on a moving block is kept, not warped */
     bool direct_ingest;          /* AFMF_DIRECT_INGEST: sample the game's frame straight into the ring and luma (SAMPLED usage) */
     int sad_int16;               /* LAST1_FG_SAD_INT16: 1 packed SAD, 0 scalar, -1 by vendor (scalar on NVIDIA) */
+    uint32_t multiplier;         /* LAST1_FG_MULTIPLIER, 2..4: images shown per real frame (1..3 generated in between) */
+    uint32_t refresh_hz;         /* LAST1_FG_REFRESH_HZ: the screen's refresh rate (0 = unknown: the multiplier as given) */
     uint32_t min_fps;            /* AFMF_MIN_FPS: no companions below this real frame rate (0 = always) */
     bool invalid;                /* some variable was set but unparsable; caller reports it */
 };

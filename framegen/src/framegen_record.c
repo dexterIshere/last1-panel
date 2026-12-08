@@ -118,10 +118,11 @@ uint32_t afmf_framegen_max_levels(const struct afmf_framegen *fg)
     return fg->max_levels;
 }
 
-/* Records the interpolated frame with `set` (which names the output image). */
+/* Records the interpolated frame with `set` (which names the output image), at `phase` between
+ * the previous frame (0) and the current one (1). */
 void afmf_framegen_record_interpolate(struct afmf_device *dev, struct afmf_framegen *fg,
                                       VkCommandBuffer cmd, uint32_t slot, VkDescriptorSet set,
-                                      enum variant variant)
+                                      enum variant variant, float phase)
 {
     const struct afmf_framegen_pipelines *pl = dev->framegen_pipelines;
     uint32_t out_w = fg->extent.width, out_h = fg->extent.height;
@@ -133,6 +134,7 @@ void afmf_framegen_record_interpolate(struct afmf_device *dev, struct afmf_frame
         .flow_scale = (float)fg->flow_scale,
         /* One 8-bit level: HUD text is drawn after anti-aliasing and repeats exactly. */
         .hud_threshold = afmf_config_get()->hud_detect ? 1.0f / 255.0f : 0.0f,
+        .phase = phase,
     };
     dev->fns.cmd_push_constants(cmd, pl->layouts[PASS_INTERPOLATE], VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                 (uint32_t)sizeof push, &push);
@@ -142,9 +144,9 @@ void afmf_framegen_record_interpolate(struct afmf_device *dev, struct afmf_frame
 }
 
 /* The fixed part of a frame: luma, pyramid, scene change detector, then, with a companion, the
- * coarse-to-fine search and (unless the output is direct, which names the target) the
- * interpolated frame into fg->output. Depends only on the slot (constants region), the parity
- * (descriptor sets), `companion` and `levels`. */
+ * coarse-to-fine search. Depends only on the slot (constants region), the parity (descriptor
+ * sets), `companion` and `levels`. The interpolated frames follow in the primary: their number
+ * and phases change with the frame. */
 void afmf_framegen_record_flow(struct afmf_device *dev, struct afmf_framegen *fg, VkCommandBuffer cmd,
                                uint32_t slot, uint32_t p, uint32_t levels, bool companion)
 {
@@ -196,8 +198,4 @@ void afmf_framegen_record_flow(struct afmf_device *dev, struct afmf_framegen *fg
             afmf_framegen_profiler_mark(dev, fg, cmd, slot, STAGE_SCALE);
         }
     }
-
-    /* The frame in between, into fg->output. */
-    if (companion && !fg->direct)
-        afmf_framegen_record_interpolate(dev, fg, cmd, slot, fg->sets[p][SET_INTERPOLATE], fg->variant);
 }

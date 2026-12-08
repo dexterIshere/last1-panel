@@ -24,6 +24,10 @@
 #define AFMF_MAX_APP_WAITS 8u
 /* Presents queued for the presentation thread; bounded by the images in flight in practice. */
 #define AFMF_MAX_JOBS 16u
+/* Frames in a row that must ask for another multiplier before it changes. */
+#define AFMF_MULTIPLIER_FRAMES 60u
+/* Generated frames per real one at most: LAST1_FG_MULTIPLIER 4. */
+#define AFMF_MAX_COMPANIONS 3u
 /* The application's acquire is run in slices of this length under the swapchain lock, so the
  * presentation thread is never held off for longer than one slice. */
 #define AFMF_ACQUIRE_SLICE_NS 1000000ull
@@ -51,11 +55,12 @@
  * copied (present id, per-present mode). */
 struct afmf_present_job {
     uint32_t real_image;
-    uint32_t companion_image;
-    bool generate;
+    uint32_t companion_images[AFMF_MAX_COMPANIONS]; /* in the order they are shown */
+    uint32_t companion_count;
+    bool generate;            /* companion_count > 0 */
     uint64_t ordinal;         /* this present's number, for the governor's one-in-n cadence */
     struct timespec arrival;
-    uint64_t hold_ns;         /* half a frame: the real frame goes out this long after the generated one is ready */
+    uint64_t hold_ns;         /* the frame time over the images shown for it (half a frame for one companion): each goes out this long after the one before */
     VkFence done;             /* the layer's submission for this frame: signalled once the generated frame is ready */
     bool have_present_id;
     uint64_t present_id;
@@ -128,9 +133,10 @@ struct afmf_swapchain {
      * previous present, so the application's thread never waits for the presentation engine: on a
      * FIFO desktop a free image comes back one refresh period after a present, and waiting for it
      * in the hook cost the application that whole period (measured: 5.1-5.9 ms at 165 Hz). */
-    bool spare_valid;
-    uint32_t spare_image;
-    VkFence spare_fence; /* signalled once the presentation engine has released spare_image */
+    uint32_t companions; /* generated frames wanted per real one: the multiplier less one */
+    bool spare_valid[AFMF_MAX_COMPANIONS];
+    uint32_t spare_image[AFMF_MAX_COMPANIONS];
+    VkFence spare_fence[AFMF_MAX_COMPANIONS]; /* signalled once the presentation engine has released the spare */
 
     uint64_t present_count;
     uint64_t generated;
@@ -149,6 +155,15 @@ struct afmf_swapchain {
      * move it. */
     uint32_t governor_step;
     uint32_t late_streak, early_streak;
+    /* How many images go out per real frame (2..companions + 1) when the screen's refresh rate
+     * is known: never more than the screen can show. `blocked_ms` is what the application's
+     * thread waited on the presentation engine since its last present (acquire, a full queue):
+     * a game held back by the screen could make frames faster than its cadence says. */
+    uint32_t shown;
+    uint32_t shown_wanted;
+    uint32_t shown_votes;
+    double blocked_ms;
+    double blocked_ms_ema;
     bool under_floor; /* the real frame rate is below AFMF_MIN_FPS: no companions until it clears it by a margin */
     uint64_t reduced_frames; /* presents that went out without a companion because of the step */
     double frame_ms_ema; /* smoothed time between the application's presents, for pacing */

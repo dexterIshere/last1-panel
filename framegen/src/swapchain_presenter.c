@@ -1,5 +1,5 @@
-/* The presentation thread: the generated frame at once, the real one after the pacing hold,
- * then the next spare. Under Proton each vkQueuePresentKHR measured 170-400 us of host time on
+/* The presentation thread: the first generated frame at once, the others and the real one each
+ * a pacing hold after the one before, then the next spares. Under Proton each vkQueuePresentKHR measured 170-400 us of host time on
  * the application's thread; both presents run here instead. */
 
 #include "swapchain_internal.h"
@@ -99,6 +99,12 @@ static VkResult present_one(struct afmf_device *dev, struct afmf_swapchain *sc, 
     return res;
 }
 
+/* Errors beat SUBOPTIMAL, SUBOPTIMAL beats SUCCESS; of two alike, the first. */
+static VkResult worse(VkResult a, VkResult b)
+{
+    return a < 0 ? a : b < 0 ? b : a != VK_SUCCESS ? a : b;
+}
+
 void *afmf_sc_presenter_main(void *arg)
 {
     struct afmf_swapchain *sc = arg;
@@ -113,47 +119,52 @@ void *afmf_sc_presenter_main(void *arg)
         struct afmf_present_job job = sc->jobs[sc->job_head];
         bool draining = sc->presenter_stop;
 
+        pthread_mutex_unlock(&sc->job_lock);
+
+        /* The generated frames, in the order they are shown, each given its share of the interval
+         * before the next image goes out. The first cannot show before its GPU work is done, and
+         * under contention that is milliseconds after the present call: the shares count from
+         * there, capped at one share after arrival so a starved GPU does not pile latency on. A
+         * stop request (teardown) cuts the waits short. */
         VkResult first = VK_SUCCESS;
-        if (job.generate) {
-            pthread_mutex_unlock(&sc->job_lock);
-            first = present_one(dev, sc, job.companion_image, sc->sem_generated[job.companion_image],
-                                &job, false);
-            /* Hold the real frame back so the generated one gets its half of the interval. The
-             * generated frame cannot show before its GPU work is done, and under contention that
-             * is milliseconds after the present call: the half frame counts from there, capped at
-             * one frame after arrival so a starved GPU does not pile latency on. A stop request
-             * (teardown) cuts the wait short. */
-            struct timespec until = job.arrival;
-            if (job.hold_ns > 0 && !draining) {
+        uint64_t base_ns = 0;
+        for (uint32_t k = 0; k < job.companion_count; k++) {
+            uint32_t image = job.companion_images[k];
+            first = worse(first, present_one(dev, sc, image, sc->sem_generated[image], &job, false));
+            if (job.hold_ns == 0 || draining)
+                continue;
+            double delay_ms = 0.0;
+            if (k == 0) {
                 (void)dev->fns.wait_for_fences(dev->handle, 1, &job.done, VK_TRUE, 2 * job.hold_ns);
                 struct timespec ready;
                 (void)clock_gettime(CLOCK_MONOTONIC, &ready);
-                double delay_ms = elapsed_ms(&job.arrival, &ready);
+                delay_ms = elapsed_ms(&job.arrival, &ready);
                 if (delay_ms < 0.0)
                     delay_ms = 0.0;
                 uint64_t delay_ns = (uint64_t)(delay_ms * 1e6);
-                uint64_t hold = job.hold_ns + (delay_ns < job.hold_ns ? delay_ns : job.hold_ns);
-                timespec_add_ns(&until, hold);
-                pthread_mutex_lock(&sc->job_lock);
+                base_ns = delay_ns < job.hold_ns ? delay_ns : job.hold_ns;
+            }
+            struct timespec until = job.arrival;
+            timespec_add_ns(&until, base_ns + (uint64_t)(k + 1u) * job.hold_ns);
+            pthread_mutex_lock(&sc->job_lock);
+            if (k == 0) {
                 sc->gpu_delay_ms += delay_ms;
                 sc->last_delay_ms = delay_ms;
-                sc->hold_ms += (double)hold / 1e6;
-                /* The next real frame arriving ends the hold: past that point it only piles
-                 * latency and images up (after a hitch the frame time EMA overstates the
-                 * frame for a while). The hook broadcasts job_cond when it queues. */
-                while (!sc->presenter_stop && sc->job_count < 2 &&
-                       pthread_cond_timedwait(&sc->job_cond, &sc->job_lock, &until) != ETIMEDOUT)
-                    ;
-            } else {
-                pthread_mutex_lock(&sc->job_lock);
+                sc->hold_ms += (double)(base_ns + (uint64_t)job.companion_count * job.hold_ns) / 1e6;
             }
+            /* The next real frame arriving ends the hold: past that point it only piles latency
+             * and images up (after a hitch the frame time EMA overstates the frame for a while).
+             * The work thread broadcasts job_cond when it queues. */
+            while (!sc->presenter_stop && sc->job_count < 2 &&
+                   pthread_cond_timedwait(&sc->job_cond, &sc->job_lock, &until) != ETIMEDOUT)
+                ;
+            pthread_mutex_unlock(&sc->job_lock);
         }
-        pthread_mutex_unlock(&sc->job_lock);
         VkResult second = present_one(dev, sc, job.real_image,
                                       job.real_unwaited ? VK_NULL_HANDLE : sc->sem_real[job.real_image],
                                       &job, true);
 
-        /* Line up the next companion's image while the application renders. */
+        /* Line up the next companions' images while the application renders. */
         struct timespec r0, r1;
         (void)clock_gettime(CLOCK_MONOTONIC, &r0);
         wsi_take(sc);
@@ -165,7 +176,7 @@ void *afmf_sc_presenter_main(void *arg)
         sc->refill_ms += elapsed_ms(&r0, &r1);
         /* The worst outcome reaches the application with its next present call. Errors beat
          * SUBOPTIMAL, SUBOPTIMAL beats SUCCESS. */
-        VkResult worst = first < 0 ? first : second < 0 ? second : first != VK_SUCCESS ? first : second;
+        VkResult worst = worse(first, second);
         if (sc->deferred_result >= 0 && (worst < 0 || sc->deferred_result == VK_SUCCESS))
             sc->deferred_result = worst;
         sc->job_head = (sc->job_head + 1) % AFMF_MAX_JOBS;

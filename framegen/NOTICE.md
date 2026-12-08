@@ -38,5 +38,11 @@ Vérifiés par une revue du code (sécurité, robustesse, NVIDIA), 2026-11-04.
   du périphérique).
 - `oldSwapchain` : génération arrêtée sur l'ancienne avant la recréation.
 - 8 images au plus.
+- ×3 et ×4 (`LAST1_FG_MULTIPLIER`) : deux ou trois images générées par image du
+  jeu, aux tiers ou aux quarts du mouvement (`phase` de l'interpolation), chacune
+  dans une image de la swapchain acquise d'avance et présentée à son tour. Sans
+  place pour ces images en plus, la swapchain reste en ×2.
+- Fréquence de l'écran connue (`LAST1_FG_REFRESH_HZ`) : jamais plus d'images que
+  l'écran n'en montre ; la couche passe de ×2 à ×3 et revient toute seule.
 - SAD 16 bits empaquetée coupée sur NVIDIA.
 - Options de durcissement de la compilation.

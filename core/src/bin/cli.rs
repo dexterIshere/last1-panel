@@ -210,16 +210,15 @@ fn run(command: &[String]) -> ExitCode {
         .collect();
     // Smooth Motion : seulement là où il agit (games/smooth_motion.rs).
     let smooth = smooth_motion_decision(command, proton, &profile, &gpus, &tools);
+    // Les écrans, lus par le bureau (hyprctl, kscreen-doctor) dans la session
+    // de Steam : le HDR « Automatique » et la génération d'images les suivent.
+    let outputs = Panel::session().outputs().unwrap_or_default();
     let context = Context {
         proton,
         smooth_motion: smooth.is_ok(),
         tools,
         logs: game_logs(),
-        // Le HDR « Automatique » suit l'écran : lu par le bureau (hyprctl,
-        // kscreen-doctor), dans la session de Steam.
-        hdr_screen: Panel::session()
-            .outputs()
-            .is_ok_and(|outputs| outputs.iter().any(|output| output.enabled && output.hdr == Some(true))),
+        hdr_screen: outputs.iter().any(|output| output.enabled && output.hdr == Some(true)),
         ..Context::default()
     }
     .with_gpus(&gpus);
@@ -300,6 +299,7 @@ fn run(command: &[String]) -> ExitCode {
             decision,
             log.as_deref(),
             framegen::under_gamescope(command),
+            framegen::screen_refresh_hz(&outputs),
         );
         // Ce qui est prévu, lu dans le jeu par le service de la session : le
         // relevé de la partie dit si la génération d'images a vraiment agi.

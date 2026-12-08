@@ -17,13 +17,15 @@ bool afmf_sc_chain_allows_mailbox(const struct afmf_device *dev, VkSurfaceKHR su
 
 /* swapchain_record.c */
 VkResult afmf_sc_record_frame(struct afmf_device *dev, struct afmf_swapchain *sc, VkCommandBuffer cmd,
-                              uint32_t slot, uint32_t i, bool generate, uint32_t j);
+                              uint32_t slot, uint32_t i, uint32_t count, const uint32_t *js);
 
 /* swapchain_cadence.c */
 uint64_t afmf_sc_update_cadence(struct afmf_device *dev, struct afmf_swapchain *sc);
 bool afmf_sc_governor_allows(struct afmf_swapchain *sc, double last_delay_ms, uint64_t ordinal);
 void afmf_sc_spare_refill(struct afmf_device *dev, struct afmf_swapchain *sc, uint64_t timeout);
-bool afmf_sc_spare_take(struct afmf_device *dev, struct afmf_swapchain *sc, uint32_t *image);
+uint32_t afmf_sc_governor_companions(struct afmf_swapchain *sc);
+uint32_t afmf_sc_spare_take(struct afmf_device *dev, struct afmf_swapchain *sc, uint32_t *images,
+                            uint32_t want);
 
 /* swapchain_presenter.c */
 void *afmf_sc_presenter_main(void *arg);

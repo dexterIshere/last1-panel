@@ -39,8 +39,13 @@ VkResult afmf_sc_present_generated(struct afmf_device *dev, struct afmf_swapchai
          * on its fence for the pacing: that frame has to be done before the work thread resets
          * it, so at most image_count frames are in flight between here and their presents. */
         pthread_mutex_lock(&sc->job_lock);
-        while (sc->in_flight >= sc->image_count && !sc->presenter_stop)
-            pthread_cond_wait(&sc->drain_cond, &sc->job_lock);
+        if (sc->in_flight >= sc->image_count && !sc->presenter_stop) {
+            while (sc->in_flight >= sc->image_count && !sc->presenter_stop)
+                pthread_cond_wait(&sc->drain_cond, &sc->job_lock);
+            struct timespec t_free;
+            (void)clock_gettime(CLOCK_MONOTONIC, &t_free);
+            sc->blocked_ms += elapsed_ms(&t_start, &t_free); /* held back by the screen, like an acquire */
+        }
         sc->in_flight++;
         pthread_mutex_unlock(&sc->job_lock);
 
@@ -108,11 +113,10 @@ VkResult afmf_sc_present_generated(struct afmf_device *dev, struct afmf_swapchai
         afmf_sc_gen_disable(sc, "layer submission failed");
         return afmf_device_queue_present(dev, queue, info);
     }
-    bool generate = job.generate;
-    uint32_t j = job.companion_image;
 
     (void)clock_gettime(CLOCK_MONOTONIC, &t_present);
-    if (generate) {
+    for (uint32_t k = 0; k < job.companion_count; k++) {
+        uint32_t j = job.companion_images[k];
         VkPresentInfoKHR companion = {
             .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
             .waitSemaphoreCount = 1,
@@ -160,7 +164,7 @@ VkResult afmf_sc_present_generated(struct afmf_device *dev, struct afmf_swapchai
         pthread_mutex_unlock(&dev->async_lock);
     (void)clock_gettime(CLOCK_MONOTONIC, &t_real);
 
-    /* Try to line up the next companion's image now: by the next present, a frame later, the
+    /* Try to line up the next companions' images now: by the next present, a frame later, the
      * presentation engine has had time to release one. */
     afmf_sc_spare_refill(dev, sc, 0);
     wsi_give(sc);

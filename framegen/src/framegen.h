@@ -45,17 +45,19 @@ void afmf_framegen_set_family(struct afmf_device *dev, struct afmf_framegen *fg,
 
 /* Records, into a command buffer on a compute-capable queue:
  *   1. a copy of `current` (a swapchain image in TRANSFER_SRC_OPTIMAL) into the colour ring,
- *   2. the luma pyramid and scene change detector on the new frame, and, when `target` is not
- *      VK_NULL_HANDLE, the block search,
- *   3. when `target` is not VK_NULL_HANDLE (a swapchain image in TRANSFER_DST_OPTIMAL): the
- *      interpolated frame between the previous and the new one, copied into it.
+ *   2. the luma pyramid and scene change detector on the new frame, and, with a target, the
+ *      block search,
+ *   3. for each of the `target_count` targets (swapchain images in TRANSFER_DST_OPTIMAL): the
+ *      interpolated frame between the previous and the new one, copied into it; target k of n
+ *      sits at (k + 1) / (n + 1) of the way, so one target is the midpoint.
  * Without a target the frame only enters the history (about a fifth of the cost).
  * `slot` selects the constants region so `slots` command buffers can be in flight;
- * `current_index` and `target_index` are the images' indices in the swapchain (the direct paths
- * select their views by them). */
+ * `current_index` and `target_indices` are the images' indices in the swapchain (the direct
+ * paths select their views by them). */
 void afmf_framegen_record(struct afmf_device *dev, struct afmf_framegen *fg, VkCommandBuffer cmd,
-                          uint32_t slot, VkImage current, uint32_t current_index, VkImage target,
-                          uint32_t target_index);
+                          uint32_t slot, VkImage current, uint32_t current_index,
+                          const VkImage *targets, const uint32_t *target_indices,
+                          uint32_t target_count);
 
 /* Pyramid levels the search uses from now on, between 5 and what the swapchain was set up with;
  * fewer levels cost less and reach shorter motion. The governor lowers it under GPU contention. */
