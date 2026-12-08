@@ -620,8 +620,27 @@ pub async fn performance_report(panel: State<'_, Arc<Panel>>) -> Result<Report> 
 /// au joueur (se reconnecter).
 #[tauri::command]
 pub async fn performance_fix(panel: State<'_, Arc<Panel>>, fixes: Vec<Fix>) -> Result<Vec<String>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// Une correction à la fois : une mise à jour du système dure, et la
+    /// fenêtre peut être rechargée pendant.
+    static FIXING: AtomicBool = AtomicBool::new(false);
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) {
+            FIXING.store(false, Ordering::SeqCst);
+        }
+    }
+    if FIXING.swap(true, Ordering::SeqCst) {
+        return Err(CoreError::message(t(
+            "Une correction est déjà en cours : elle continue, rien n'a été relancé.",
+            "A fix is already running: it carries on, nothing was started again.",
+        ))
+        .to_string());
+    }
+    let running = Running;
     let panel = panel.inner().clone();
     blocking(move || {
+        let _running = running;
         use last1_panel_core::display::hypr_migrate;
         use last1_panel_core::system::update_check::{self, Verdict};
         let home = last1_panel_core::paths::home_dir();
@@ -681,6 +700,12 @@ pub async fn performance_fix(panel: State<'_, Arc<Panel>>, fixes: Vec<Fix>) -> R
                 } else {
                     t("Mot de passe non donné : rien n'a changé.", "No password given: nothing changed.")
                 }));
+            }
+            if !output.success() && output.stderr.contains("unable to lock database") {
+                return Err(CoreError::message(t(
+                    "Une autre installation de paquets n'a pas fini : rien n'a changé. Réessayez dans quelques minutes.",
+                    "Another package install hasn't finished: nothing changed. Try again in a few minutes.",
+                )));
             }
             if !output.success() {
                 return Err(CoreError::ToolFailed {

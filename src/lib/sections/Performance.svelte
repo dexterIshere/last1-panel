@@ -11,13 +11,15 @@
   import Spinner from "$lib/components/ui/Spinner.svelte";
   import Switch from "$lib/components/ui/Switch.svelte";
   import { app } from "$lib/state/app.svelte";
+  import { perfFix } from "$lib/state/perfFix.svelte";
+  import { onMount } from "svelte";
   import { i18n, t } from "$lib/i18n.svelte";
   import { Check, CircleAlert, Copy, Info, RefreshCw, TriangleAlert, Wrench } from "@lucide/svelte";
 
   let report = $state<PerfReport | null>(null);
   let loading = $state(true);
-  /** Corrections en cours (une, ou toutes). */
-  let fixing = $state<PerfFix[]>([]);
+  /** Corrections en cours (une, ou toutes), même lancées avant de changer de page. */
+  const fixing = $derived(perfFix.kinds);
   let error = $state<string | null>(null);
   let notices = $state<string[]>([]);
   let copied = $state(false);
@@ -47,12 +49,18 @@
   const sharing = $derived(app.sharing);
   const setSharing = (enabled: boolean) => app.setSharing(enabled).catch((e) => (error = errorMessage(e)));
 
-  async function fix(kinds: PerfFix[]) {
-    fixing = kinds;
+  const fix = (kinds: PerfFix[]) => follow(kinds, perfFix.start(kinds));
+
+  // Revenu sur la page pendant une correction : son résultat s'affiche ici.
+  onMount(() => {
+    if (perfFix.running) follow(perfFix.kinds, perfFix.running);
+  });
+
+  async function follow(kinds: PerfFix[], running: Promise<string[]>) {
     error = null;
     notices = [];
     try {
-      notices = await api.performanceFix(kinds);
+      notices = await running;
       await load();
       // Relu après coup : un réglage qui n'a pas pris le dit, jamais rien
       // de muet.
@@ -67,7 +75,6 @@
     } catch (e) {
       error = errorMessage(e);
     }
-    fixing = [];
   }
 
   async function copy() {

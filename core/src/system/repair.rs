@@ -29,6 +29,27 @@ ExecStartPost=-chmod 0666 /dev/ntsync
 WantedBy=sysinit.target
 ";
 
+/// Verrou de pacman : posé le temps d'une installation de paquets.
+const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";
+
+/// Avant toute installation de paquets : une autre en cours (une mise à
+/// jour lancée avant et pas finie, pacman dans un terminal) est attendue,
+/// une heure au plus ; un verrou que plus personne ne tient (programme tué
+/// en pleine installation) est retiré. Sinon pacman échoue (« unable to
+/// lock database »).
+fn pacman_wait(lock: &str) -> String {
+    format!(
+        r#"last1_busy() {{ [ -e {lock} ] && pgrep -x 'pacman|pamac-daemon|paru|yay|pikaur' >/dev/null; }}
+waited=0
+while last1_busy; do
+  if [ "$waited" -ge 3600 ]; then echo "une autre installation de paquets tourne depuis plus d'une heure" >&2; exit 1; fi
+  sleep 5
+  waited=$((waited + 5))
+done
+rm -f {lock}"#
+    )
+}
+
 /// Script d'administrateur pour `fixes` (rien s'il n'y a rien à faire en
 /// administrateur). `etc` : /etc, ou un dossier de test. `power_profiles` :
 /// power-profiles-daemon présent (le mode performance passe alors par lui,
@@ -256,6 +277,9 @@ systemd-tmpfiles --create "$conf""#
             Fix::Performance | Fix::LowLatency | Fix::WrapGames | Fix::Restart | Fix::SystemUpdate | Fix::HyprlandLua | Fix::GameTextures => {}
         }
     }
+    if parts.iter().any(|part| part.contains("pacman ")) {
+        parts.insert(0, pacman_wait(PACMAN_LOCK));
+    }
     // Jamais de mise à jour complète qui casserait le bureau
     // (system_update.rs).
     Ok((!parts.is_empty()).then(|| crate::system::system_update::guarded(&format!("set -e\n{}\n", parts.join("\n")))))
@@ -330,7 +354,7 @@ mod tests {
             assert!(script.contains(expected), "{expected}\n{script}");
         }
         // La mise à jour du système passe avant tout le reste.
-        assert!(script.contains("\nset -e\nlast1_syu --noconfirm\n"), "{script}");
+        assert!(script.contains("\ndone\nrm -f /var/lib/pacman/db.lck\nlast1_syu --noconfirm\n"), "{script}");
         assert!(script.starts_with("last1_syu() {"), "{script}");
         // Le shell le lit sans erreur.
         let check = Command::new("/bin/sh").args(["-n", "-c", &script]).status().unwrap();
@@ -342,6 +366,44 @@ mod tests {
         assert_eq!(root_script(&[Fix::LowLatency, Fix::WrapGames], Path::new("/etc"), false, true, &[]).unwrap(), None);
         // Sans pacman, MangoHud ne s'installe pas d'ici.
         assert!(root_script(&[Fix::InstallMangoHud], Path::new("/etc"), false, false, &[]).is_err());
+    }
+
+    /// Une installation déjà en cours est attendue ; un verrou laissé sans
+    /// personne est retiré.
+    #[test]
+    fn another_package_install_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let lock = dir.path().join("db.lck");
+        // Faux pgrep : « pacman » tourne tant que le fichier running existe ;
+        // faux sleep : la première attente le fait finir.
+        let running = dir.path().join("running");
+        for (tool, body) in [
+            ("pgrep", format!("[ -e {} ]", running.display())),
+            ("sleep", format!("echo slept >> {0}/calls; rm -f {1}", dir.path().display(), running.display())),
+        ] {
+            let path = bin.join(tool);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let wait = pacman_wait(&lock.to_string_lossy());
+        let run = || Command::new("/bin/sh").args(["-c", &wait]).env("PATH", &path).status().unwrap().success();
+        // Une installation en cours : attendue, puis son verrou est parti.
+        fs::write(&lock, "").unwrap();
+        fs::write(&running, "").unwrap();
+        assert!(run());
+        assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap(), "slept\n");
+        assert!(!lock.exists());
+        // Un verrou sans personne : retiré sans attendre.
+        fs::write(&lock, "").unwrap();
+        assert!(run());
+        assert_eq!(fs::read_to_string(dir.path().join("calls")).unwrap(), "slept\n");
+        assert!(!lock.exists());
+        // Sans paquet à installer, rien de tout ça.
+        let script = root_script(&[Fix::SplitLock], Path::new("/etc"), false, true, &[]).unwrap().unwrap();
+        assert!(!script.contains("db.lck"));
     }
 
     #[test]
