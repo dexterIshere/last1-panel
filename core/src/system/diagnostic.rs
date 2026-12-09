@@ -289,6 +289,25 @@ fn link_text(width: u32, speed: Option<f64>) -> String {
     }
 }
 
+/// Voies que la carte a vraiment : ces modèles n'en câblent que 8 (ou 4),
+/// même quand la puce en annonce 16 (RTX 5060 Ti : « carte x16 » d'après
+/// le noyau). En x8 dans un emplacement x16, ils sont comme prévu.
+fn design_lanes(name: Option<&str>) -> u32 {
+    const X8: [&str; 11] = [
+        "RTX 5060", "RTX 5050", "RTX 4060", "RTX 3050", "RX 7600", "RX 6600", "RX 6650", "Arc A380", "Arc A310",
+        "Arc B570", "Arc B580",
+    ];
+    const X4: [&str; 2] = ["RX 6500", "RX 6400"];
+    let name = name.unwrap_or_default();
+    if X4.iter().any(|model| name.contains(model)) {
+        4
+    } else if X8.iter().any(|model| name.contains(model)) {
+        8
+    } else {
+        32
+    }
+}
+
 /// Une carte AMD ou Intel a son propre commutateur PCI Express : la liaison
 /// avec l'emplacement est en haut de ce commutateur (même fabricant que la
 /// puce), pas celle de la puce, interne à la carte.
@@ -510,7 +529,12 @@ pub fn run(src: &Sources) -> Report {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| read(&entry.path().join("type")).as_deref() == Some("Battery"));
+        // Pas celle d'une manette ou d'une souris sans fil (« Device ») :
+        // seulement celle qui alimente le PC.
+        .any(|entry| {
+            read(&entry.path().join("type")).as_deref() == Some("Battery")
+                && read(&entry.path().join("scope")).as_deref() != Some("Device")
+        });
     // Last1 Panel aussi, dans les jeux qui passent par lui (games/launch.rs) :
     // power-profiles-daemon (mode performance tenu le temps du jeu), sinon GameMode, qui ne change
     // le mode du processeur que pour un compte de son groupe (règle polkit).
@@ -839,7 +863,9 @@ pub fn run(src: &Sources) -> Report {
                 .name
                 .as_deref()
                 .is_some_and(|name| ["Mobile", "Max-Q", "Laptop"].iter().any(|word| name.contains(word)));
-        if let Some(link) = slot_link(&device, gpu.vendor_id) {
+        if let Some(mut link) = slot_link(&device, gpu.vendor_id) {
+            // Carte faite pour moins de voies que ce qu'elle annonce.
+            link.card = link.card.min(design_lanes(gpu.name.as_deref()));
             // Au repos, le pilote peut réduire la liaison pour économiser
             // l'énergie : on juge sur celle mesurée pendant une partie.
             let measured = src.pcie_in_game.iter().find(|game| game.slot == gpu.pci_slot);
@@ -2852,6 +2878,16 @@ mod tests {
         let laptop = Gpu { name: Some("GeForce RTX 3080 Laptop GPU".into()), ..desktop.clone() };
         assert_eq!(pcie(&laptop, Some((8, Some(16.0)))).0, Some(Level::Info));
         assert_eq!(pcie(&laptop, None).0, None);
+        // RTX 5060 Ti : 8 voies par construction, en x8 comme prévu.
+        let x8 = Gpu { name: Some("GeForce RTX 5060 Ti".into()), ..desktop.clone() };
+        assert_eq!(
+            pcie(&x8, Some((8, Some(32.0)))),
+            (None, "x8 en PCIe 5.0, même en jeu (carte x8, emplacement ?)".to_string())
+        );
+        // Manette sans fil : sa batterie ne fait pas de la tour un portable.
+        write(pc.sys.join("class/power_supply/ps-controller-battery/type"), "Battery\n");
+        write(pc.sys.join("class/power_supply/ps-controller-battery/scope"), "Device\n");
+        assert_eq!(pcie(&desktop, Some((8, None))).0, Some(Level::Warning));
         write(pc.sys.join("class/dmi/id/chassis_type"), "10\n");
         assert_eq!(
             pcie(&desktop, Some((8, Some(16.0)))),
