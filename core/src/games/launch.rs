@@ -110,19 +110,40 @@ impl Plan {
                 .or_else(|| (existing("MANGOHUD").as_deref() == Some("1")).then(|| "read_cfg".to_string()));
             let value = match user {
                 Some(user) => {
-                    let ours: Vec<&str> = self
+                    let ours: Vec<String> = self
                         .mangohud
                         .iter()
-                        .map(String::as_str)
-                        .filter(|o| !HIDDEN.contains(o) && *o != "read_cfg")
+                        .filter(|o| !HIDDEN.contains(&o.as_str()) && o.as_str() != "read_cfg")
+                        .map(|o| escaped(o))
                         .collect();
                     if ours.is_empty() { user } else { format!("{user},{}", ours.join(",")) }
                 }
-                None => self.mangohud.join(","),
+                None => self.mangohud.iter().map(|o| escaped(o)).collect::<Vec<_>>().join(","),
             };
             out.push(("MANGOHUD_CONFIG".into(), value));
         }
         out
+    }
+}
+
+/// Une option dans MANGOHUD_CONFIG : MangoHud coupe aussi aux « : », « ; »
+/// et « = » (overlay_params.cpp, parse_string), qui s'échappent par « \ ».
+/// Sans cela, pci_dev=0000:03:00.0 devenait trois options cassées et la
+/// carte des jeux n'était pas mesurée. Le fichier de configuration
+/// (MANGOHUD_CONFIGFILE) prend la valeur telle quelle : rien à échapper.
+fn escaped(option: &str) -> String {
+    match option.split_once('=') {
+        Some((key, value)) => {
+            let mut out = format!("{key}=");
+            for c in value.chars() {
+                if matches!(c, ',' | ':' | ';' | '=') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+            out
+        }
+        None => option.to_string(),
     }
 }
 
@@ -417,7 +438,8 @@ mod tests {
         let vars = env(&plan(&GameProfile::default(), &context));
         assert_eq!(get(&vars, "__NV_PRIME_RENDER_OFFLOAD").as_deref(), Some("1"));
         assert_eq!(get(&vars, "__VK_LAYER_NV_optimus").as_deref(), Some("NVIDIA_only"));
-        assert!(get(&vars, "MANGOHUD_CONFIG").unwrap().contains("pci_dev=0000:01:00.0"));
+        // Les « : » échappés : MangoHud coupe ses options aussi aux « : ».
+        assert!(get(&vars, "MANGOHUD_CONFIG").unwrap().contains(",pci_dev=0000\\:01\\:00.0,"));
         // Portable Ryzen + Radeon : Mesa, par l'adresse de la carte.
         let mut gpus =
             vec![card(Vendor::Amd, "0000:06:00.0", true, true), card(Vendor::Amd, "0000:03:00.0", false, false)];
@@ -671,18 +693,20 @@ mod tests {
             "no_display".into(),
             "autostart_log=1".into(),
             "output_folder=/home/a/p".into(),
+            "pci_dev=0000:03:00.0".into(),
         ];
         let file = merged_mangohud_file("fps\nautostart_log=0\n", "", &ours);
+        // Dans le fichier, la carte sans « \\ » : MangoHud la lit telle quelle.
         assert_eq!(
             file,
-            "fps\nautostart_log=0\n# Last1 Panel : mesure des parties (clés lues en dernier)\nautostart_log=1\noutput_folder=/home/a/p\n"
+            "fps\nautostart_log=0\n# Last1 Panel : mesure des parties (clés lues en dernier)\nautostart_log=1\noutput_folder=/home/a/p\npci_dev=0000:03:00.0\n"
         );
         // MangoHud caché par le joueur (MANGOHUD_CONFIG=read_cfg,no_display) :
         // transparent plutôt que no_display, qui empêche l'enregistrement.
         let file = merged_mangohud_file("fps\nbackground_alpha=0.6\n", "read_cfg,no_display", &ours);
         assert_eq!(
             file,
-            "fps\nbackground_alpha=0.6\n# Last1 Panel : mesure des parties (clés lues en dernier)\nautostart_log=1\noutput_folder=/home/a/p\nalpha=0\nbackground_alpha=0\n"
+            "fps\nbackground_alpha=0.6\n# Last1 Panel : mesure des parties (clés lues en dernier)\nautostart_log=1\noutput_folder=/home/a/p\npci_dev=0000:03:00.0\nalpha=0\nbackground_alpha=0\n"
         );
     }
 }
