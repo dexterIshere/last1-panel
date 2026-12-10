@@ -72,13 +72,19 @@ pub fn is_sensitive(name: &str) -> bool {
 }
 
 /// Pilotes Vulkan dont les jeux ont besoin (DXVK, VKD3D-Proton), en 64 et
-/// 32 bits (Steam, jeux 32 bits), pour les cartes du PC.
+/// 32 bits (Steam, jeux 32 bits), pour les cartes qui servent : une puce
+/// intégrée sans écran branché, à côté d'une carte à part, ne sert ni au
+/// bureau ni aux jeux (Radeon d'un Ryzen 7000 rallumée en coupant le CSM) :
+/// son pilote n'aiderait rien et offrirait aux jeux une carte de plus à choisir.
 pub fn vulkan_packages(gpus: &[Gpu]) -> Vec<&'static str> {
+    let dedicated = gpus.iter().any(|g| !g.integrated);
+    let used: Vec<&Gpu> =
+        gpus.iter().filter(|g| !dedicated || !g.integrated || g.connectors.iter().any(|c| c.connected)).collect();
     let mut packages = Vec::new();
-    if gpus.iter().any(|g| g.vendor == Vendor::Nvidia) {
+    if used.iter().any(|g| g.vendor == Vendor::Nvidia) {
         packages.extend(["nvidia-utils", "lib32-nvidia-utils"]);
     }
-    if gpus.iter().any(|g| g.vendor == Vendor::Amd) {
+    if used.iter().any(|g| g.vendor == Vendor::Amd) {
         packages.extend(["vulkan-radeon", "lib32-vulkan-radeon"]);
     }
     packages
@@ -107,6 +113,39 @@ pub fn installed_version(exec: &dyn Exec, package: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::exec::{FakeExec, Output};
+
+    fn card(vendor: Vendor, integrated: bool, screen: bool) -> Gpu {
+        Gpu {
+            card: "card1".into(),
+            pci_slot: "0000:01:00.0".into(),
+            vendor,
+            vendor_id: 0,
+            device_id: 0,
+            name: None,
+            driver: None,
+            driver_version: None,
+            boot_vga: screen,
+            integrated,
+            games: !integrated,
+            connectors: vec![crate::system::gpu::Connector { name: "DP-1".into(), connected: screen }],
+        }
+    }
+
+    #[test]
+    fn vulkan_for_the_cards_in_use() {
+        // Ryzen 7000 + RTX, CSM coupé : la Radeon intégrée sans écran ne compte pas.
+        let rtx = card(Vendor::Nvidia, false, true);
+        assert_eq!(
+            vulkan_packages(&[card(Vendor::Amd, true, false), rtx.clone()]),
+            ["nvidia-utils", "lib32-nvidia-utils"]
+        );
+        // Un écran sur la puce intégrée : elle sert, son pilote aussi.
+        assert_eq!(vulkan_packages(&[card(Vendor::Amd, true, true), rtx]).len(), 4);
+        // Seule carte du PC (portable AMD, écran éteint) : toujours.
+        assert_eq!(vulkan_packages(&[card(Vendor::Amd, true, false)]), ["vulkan-radeon", "lib32-vulkan-radeon"]);
+        // Radeon à part sans écran (calcul, second écran débranché) : gardée.
+        assert_eq!(vulkan_packages(&[card(Vendor::Amd, false, false), card(Vendor::Nvidia, false, true)]).len(), 4);
+    }
 
     #[test]
     fn upgradable_from_the_kept_list_or_pacman() {
